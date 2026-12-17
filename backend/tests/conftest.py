@@ -11,6 +11,8 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.config import Settings
+
 
 @pytest.fixture()
 def sqlite_engine(tmp_path: Path) -> Generator[Engine, None, None]:
@@ -67,3 +69,64 @@ def reset_circuit_breakers() -> Generator[None, None, None]:
     _reset()
     yield
     _reset()
+
+
+@pytest.fixture()
+def phase4_client(
+    tmp_path: Path,
+) -> Generator[tuple[TestClient, sessionmaker[Session], Settings], None, None]:
+    """Provide an isolated, seeded, offline API for Phase 4 security tests."""
+    from app.core.config import get_settings
+    from app.core.rate_limit import rate_limiter
+    from app.db.models import Base
+    from app.db.seed import seed_demo_data
+    from app.db.session import get_db
+    from app.main import app
+
+    engine = create_engine(
+        f"sqlite:///{(tmp_path / 'phase4.db').as_posix()}",
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _set_phase4_pragmas(dbapi_connection, _connection_record) -> None:  # type: ignore[no-untyped-def]
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(engine)
+    test_sessions = sessionmaker(bind=engine, autoflush=False, class_=Session)
+    settings = Settings(
+        _env_file=None,
+        APP_ENV="test",
+        OFFLINE_MODE=True,
+        SECRET_KEY="phase4-test-secret-key-not-for-production",
+        SEED_DEMO_PASSWORD="OfflineTestPassword123!",
+        SQLITE_PATH=str(tmp_path / "phase4.db"),
+        RATE_LIMIT_REQUESTS=1000,
+        RATE_LIMIT_WINDOW_SECONDS=60,
+        CHAT_MAX_CHARS=2000,
+    )
+    with test_sessions() as db:
+        seed_demo_data(db, settings)
+
+    def override_get_db():
+        db = test_sessions()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_settings] = lambda: settings
+    rate_limiter.reset()
+    client = TestClient(app)
+    try:
+        yield client, test_sessions, settings
+    finally:
+        client.close()
+        app.dependency_overrides.clear()
+        rate_limiter.reset()
+        engine.dispose()

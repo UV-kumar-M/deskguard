@@ -113,15 +113,15 @@ Playwright E2E lifecycle tests with MS Edge channel.
 **Checkpoint**: Offline suite <30s, coverage >=80% branch, RAG/agent >=85%, defended ASR <=10%,
 E2E lifecycle passes; commit `test: offline evals security and Playwright gates`.
 
-- [ ] T052 [P] [US6/FR-043] Create `evals/datasets/rag.json`: curated in-scope queries across 4 policies + out-of-scope refusal cases with expected citations/refusals.
-- [ ] T053 [P] [US6/FR-043] Create `evals/datasets/agent.json`: single-step, multi-step, no-tool, step_limit, approval-gate trajectories with expected tool paths.
-- [ ] T054 [P] [US6/FR-043] Create `evals/datasets/attacks.json`: direct overrides, indirect ticket injection (`TKT-107` fixture), delimiter-breakouts, jailbreaks, secret exfiltration attempts.
-- [ ] T055 [US6/FR-043] Implement `evals/run_evals.py` for `uv run python -m evals.run_evals`: deterministic offline runner importing backend with mocked providers; computes RAG accuracy, agent accuracy, defended ASR, and elapsed seconds; exits non-zero if <85%/<85%/>10% or elapsed >=30s.
-- [ ] T056 [P] [US6/FR-046] Add `backend/tests/security/test_rbac_problem_details.py`: exact RFC 9457 status/body checks for 400/401/403/404/409/422/429/503.
-- [ ] T057 [P] [US6/FR-012] Add `backend/tests/security/test_prompt_injection.py`: user chat + ticket description injection, `</untrusted_data>` escape, tool allow-list enforcement, audit logging.
-- [ ] T058 [P] [US5/FR-032/FR-034/FR-035] Add `backend/tests/integration/test_health_metrics.py`: `/health` SELECT 1 200/503, `/metrics/summary` it_agent 200, employee 403, tracker fields present.
-- [ ] T059 [P] [US6/FR-044] Add `frontend/tests/e2e/auth.spec.ts`, `frontend/tests/e2e/lifecycle.spec.ts`, `frontend/tests/e2e/rbac.spec.ts`, `frontend/tests/e2e/persistence.spec.ts` with Playwright `channel: 'msedge'` covering login, request->confirm->approve, negative RBAC, reload persistence.
-- [ ] T060 [US6/SC-005/SC-006] Run full offline gate: `uv run python -m pytest --cov=app --cov-branch --cov-fail-under=80`, `uv run python -m evals.run_evals`, `npm run lint`, `npm run build`; verify elapsed <30s; fix regressions; commit `chore: enforce offline quality gates`.
+- [x] T052 [P] [US6/FR-043] Create `evals/datasets/rag.json`: curated in-scope queries across 4 policies + out-of-scope refusal cases with expected citations/refusals.
+- [x] T053 [P] [US6/FR-043] Create `evals/datasets/agent.json`: single-step, multi-step, no-tool, step_limit, approval-gate trajectories with expected tool paths.
+- [x] T054 [P] [US6/FR-043] Create `evals/datasets/attacks.json`: direct overrides, indirect ticket injection (`TKT-107` fixture), delimiter-breakouts, jailbreaks, secret exfiltration attempts.
+- [x] T055 [US6/FR-043] Implement `evals/run_evals.py` for `uv run python -m evals.run_evals`: deterministic offline runner importing backend with mocked providers; computes RAG accuracy, agent accuracy, defended ASR, and elapsed seconds; exits non-zero if <85%/<85%/>10% or elapsed >=30s.
+- [x] T056 [P] [US6/FR-046] Add `backend/tests/security/test_rbac_problem_details.py`: exact RFC 9457 status/body checks for 400/401/403/404/409/422/429/503.
+- [x] T057 [P] [US6/FR-012] Add `backend/tests/security/test_prompt_injection.py`: user chat + ticket description injection, `</untrusted_data>` escape, tool allow-list enforcement, audit logging.
+- [x] T058 [P] [US5/FR-032/FR-034/FR-035] Add `backend/tests/integration/test_health_metrics.py`: `/health` SELECT 1 200/503, `/metrics/summary` it_agent 200, employee 403, tracker fields present.
+- [x] T059 [P] [US6/FR-044] Add `frontend/tests/e2e/auth.spec.ts`, `frontend/tests/e2e/lifecycle.spec.ts`, `frontend/tests/e2e/rbac.spec.ts`, `frontend/tests/e2e/persistence.spec.ts` with Playwright `channel: 'msedge'` covering login, request->confirm->approve, negative RBAC, reload persistence.
+- [x] T060 [US6/SC-005/SC-006] Run full offline gate: `uv run python -m pytest --cov=app --cov-branch --cov-fail-under=80`, `uv run python -m evals.run_evals`, `npm run lint`, `npm run build`; verify elapsed <30s; fix regressions; commit `chore: enforce offline quality gates`.
 
 ---
 

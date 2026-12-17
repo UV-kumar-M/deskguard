@@ -818,7 +818,12 @@ select.input { padding-right: 2rem; }
   box-shadow: none;
   border-radius: 0;
 }
-.admin-assistant-wrap .panel-header { display: none; }
+.admin-assistant-wrap .panel-header {
+  justify-content: flex-end;
+  padding: 12px 20px 0;
+  margin-bottom: 8px;
+}
+.admin-assistant-wrap .panel-header > div { display: none; }
 .admin-detail-content {
   flex: 1;
   min-height: 0;

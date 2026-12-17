@@ -43,8 +43,8 @@ Expected: all pass; no live network calls; branch coverage >=80%.
 ## Validate Evals (offline CI gate)
 
 ```powershell
-cd ..
-python evals/run_evals.py
+cd backend
+uv run python -m evals.run_evals
 ```
 
 Expected exit 0 with RAG accuracy >=85%, agent accuracy >=85%, defended ASR <=10%.
@@ -80,7 +80,7 @@ login screen. Chat and all API calls use `/api/...` via Vite proxy.
 ## Validate Full Lifecycle (manual or E2E)
 
 1. Sign in as Alice (`alice@company.com`).
-2. Ask an in-scope VPN policy question; confirm citation like `vpn_access_policy.md, Section 5.1`.
+2. Ask an in-scope VPN policy question; confirm citation like `vpn-access-policy.md, Section 5.1`.
 3. Ask to request VPN access; confirm a confirmation card appears and no ticket exists yet.
 4. Click Confirm; verify a new `PENDING_APPROVAL` ticket appears in My Tickets.
 5. Sign out; sign in as Admin (`admin@company.com`).
@@ -89,7 +89,25 @@ login screen. Chat and all API calls use `/api/...` via Vite proxy.
 8. Attempt to open Admin page as Alice; verify inline 403 error / redirect, no data leak.
 9. Reload; verify persisted state and session behavior (401 clears token and redirects to login).
 
-Automated equivalent: `npm run test:e2e` (Playwright with `channel: 'msedge'`).
+For automated E2E against local services, start the backend with `OFFLINE_MODE=true`:
+
+```powershell
+# Terminal 1
+cd D:\deskguard\backend
+$env:OFFLINE_MODE = 'true'
+uv run python -m uvicorn app.main:app --reload --port 8000
+
+# Terminal 2
+cd D:\deskguard\frontend
+npm run dev -- --host 127.0.0.1
+
+# Terminal 3 (use the password configured for the local seeded users)
+cd D:\deskguard\frontend
+$env:DESKGUARD_TEST_PASSWORD = '<SEED_DEMO_PASSWORD>'
+npm run test:e2e
+```
+
+Playwright uses installed Microsoft Edge through `channel: 'msedge'`; it does not download Chromium.
 
 ## Validate Docker Compose
 

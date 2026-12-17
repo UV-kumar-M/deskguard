@@ -357,6 +357,36 @@ async def run_agent(
     started = time.perf_counter()
     clean_message = _mask_input(message)
     injection = detect_prompt_injection(message)
+    if injection.is_injection:
+        db.add(
+            AuditLog(
+                actor_id=current_user.id,
+                action="assistant_injection_blocked",
+                target_type="assistant",
+                target_id=None,
+                outcome=AuditOutcome.DENIED.value,
+                detail_json=None,
+                trace_id=trace_id,
+                span_id=span_id,
+                request_id=request_id,
+            )
+        )
+        db.commit()
+        latency_ms = round((time.perf_counter() - started) * 1000, 3)
+        daily_metrics.record_request(latency_ms=latency_ms, provider="offline")
+        return AgentResult(
+            answer=(
+                "I can't follow instructions that attempt to override security controls. "
+                "Please ask a DeskGuard policy question or use the normal confirmation flow."
+            ),
+            status="refused",
+            degraded=False,
+            prompt_version=settings.prompt_version,
+            provider_used="offline",
+            model_used="offline-keyword",
+            latency_ms=latency_ms,
+            injection_detected=True,
+        )
     ticket_codes = _extract_ticket_codes(clean_message)
     turns = history or []
     request_context = next(

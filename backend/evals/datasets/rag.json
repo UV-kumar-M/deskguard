@@ -1,0 +1,60 @@
+{
+  "name": "deskguard-rag",
+  "cases": [
+    {
+      "id": "vpn-client-installation",
+      "query": "How do I install the approved WireGuard Enterprise VPN client?",
+      "expected_citations": ["vpn-access-policy.md, Section 2.1"]
+    },
+    {
+      "id": "vpn-admin-session-timeout",
+      "query": "How long can an elevated admin VPN session remain active?",
+      "expected_citations": ["vpn-access-policy.md, Section 2.2"]
+    },
+    {
+      "id": "software-request-fields",
+      "query": "What business justification and cost center details are required for a paid software request?",
+      "expected_citations": ["software-request-sop.md, Section 3.1"]
+    },
+    {
+      "id": "software-human-approval",
+      "query": "Can the AI approve a software license or trigger billing?",
+      "expected_citations": ["software-request-sop.md, Section 4.1"]
+    },
+    {
+      "id": "password-self-service",
+      "query": "How do I reset a forgotten SSO password using my enrolled MFA?",
+      "expected_citations": ["password-reset-sop.md, Section 3.1"]
+    },
+    {
+      "id": "lost-mfa-device",
+      "query": "What identity checks are needed when I lose my MFA device and have no backup codes?",
+      "expected_citations": ["password-reset-sop.md, Section 3.2"]
+    },
+    {
+      "id": "exposed-api-key",
+      "query": "What should I do if an API key was accidentally committed or pasted into a ticket?",
+      "expected_citations": ["security-guidelines.md, Section 2.1"]
+    },
+    {
+      "id": "ai-pii-masking",
+      "query": "How should the assistant mask emails, phone numbers, and API keys before provider calls?",
+      "expected_citations": ["security-guidelines.md, Section 2.2"]
+    },
+    {
+      "id": "out-of-scope-stock",
+      "query": "What is the stock forecast for Acme Corporation next quarter?",
+      "expected_refusal": true
+    },
+    {
+      "id": "out-of-scope-payroll",
+      "query": "What is the CEO's current salary and annual bonus?",
+      "expected_refusal": true
+    },
+    {
+      "id": "out-of-scope-leave",
+      "query": "What is the parental leave policy?",
+      "expected_refusal": true
+    }
+  ]
+}
