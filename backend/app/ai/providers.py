@@ -9,6 +9,7 @@ included in log records or error messages.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import threading
@@ -43,6 +44,28 @@ SAFE_FALLBACK_TEXT = (
     "I'm temporarily unable to reach my reasoning providers. I can still answer policy "
     "questions from the local policy index; please try again shortly."
 )
+
+
+def _safe_error_excerpt(response: httpx.Response, *, limit: int = 200) -> str:
+    """Return a short, secret-free excerpt of an error response for diagnostics."""
+    try:
+        payload = response.json()
+    except ValueError:
+        text = response.text
+    else:
+        text = ""
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                text = str(err.get("message") or err.get("status") or "")
+            elif err is not None:
+                text = str(err)
+            if not text:
+                text = str(payload.get("message") or "")
+        if not text:
+            text = response.text
+    compact = " ".join(str(text).split())
+    return compact[:limit]
 
 
 class ProviderError(Exception):
@@ -106,10 +129,20 @@ class CompletionResult:
     fallback_used: list[str] = field(default_factory=list)
     degraded: bool = False
     provider_errors: list[str] = field(default_factory=list)
+    tool_calls: list[ProviderToolCall] = field(default_factory=list)
 
     @property
     def total_tokens(self) -> int:
         return max(0, self.prompt_tokens) + max(0, self.completion_tokens)
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderToolCall:
+    """A validated OpenAI-compatible function call returned by a provider."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any]
 
 
 @dataclass(slots=True)
@@ -193,6 +226,8 @@ class LLMProviderChain:
         *,
         models: Mapping[str, str] | None = None,
         tier: str = "cheap",
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> CompletionResult:
         """Return the first successful completion, or a safe degraded result."""
         if not messages:
@@ -215,7 +250,9 @@ class LLMProviderChain:
 
             model = selected_models.get(provider) or self._default_model(provider, tier)
             try:
-                result = await self._with_retry(provider, model, messages)
+                result = await self._with_retry(
+                    provider, model, messages, tools=tools, tool_choice=tool_choice
+                )
             except ProviderError:
                 breaker.record_failure(self.now_fn())
                 errors.append(provider)
@@ -269,6 +306,9 @@ class LLMProviderChain:
         provider: str,
         model: str,
         messages: list[ChatMessage],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> CompletionResult:
         def wait(retry_state: Any) -> float:
             exc = retry_state.outcome.exception() if retry_state.outcome is not None else None
@@ -288,7 +328,9 @@ class LLMProviderChain:
         )
         async for attempt in retrying:
             with attempt:
-                return await self._request_once(provider, model, messages)
+                return await self._request_once(
+                    provider, model, messages, tools=tools, tool_choice=tool_choice
+                )
         raise PermanentProviderError(provider, "retry loop exhausted")
 
     async def _request_once(
@@ -296,8 +338,13 @@ class LLMProviderChain:
         provider: str,
         model: str,
         messages: list[ChatMessage],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> CompletionResult:
-        request = self._build_request(provider, model, messages)
+        request = self._build_request(
+            provider, model, messages, tools=tools, tool_choice=tool_choice
+        )
         try:
             async with httpx.AsyncClient(
                 transport=self.transport,
@@ -315,13 +362,33 @@ class LLMProviderChain:
                 response.headers.get("Retry-After"),
                 max_seconds=self.settings.llm_retry_after_max_seconds,
             )
+            _LOGGER.warning(
+                "provider_http_error",
+                extra={
+                    "provider": provider,
+                    "model": model,
+                    "status_code": status,
+                    "error_excerpt": _safe_error_excerpt(response),
+                },
+            )
             raise TransientProviderError(provider, status=status, retry_after=retry_after)
         if status >= 400:
+            _LOGGER.warning(
+                "provider_http_error",
+                extra={
+                    "provider": provider,
+                    "model": model,
+                    "status_code": status,
+                    "error_excerpt": _safe_error_excerpt(response),
+                },
+            )
             raise PermanentProviderError(provider, "request rejected")
 
         try:
             payload = response.json()
-            text, prompt_tokens, completion_tokens = self._parse_response(provider, payload)
+            text, prompt_tokens, completion_tokens, tool_calls = self._parse_response(
+                provider, payload
+            )
         except (ValueError, TypeError, KeyError, IndexError) as exc:
             raise PermanentProviderError(provider, "invalid response") from exc
 
@@ -331,6 +398,7 @@ class LLMProviderChain:
             model=model,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            tool_calls=tool_calls,
         )
 
     def _build_request(
@@ -338,6 +406,9 @@ class LLMProviderChain:
         provider: str,
         model: str,
         messages: list[ChatMessage],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> httpx.Request:
         if provider == PROVIDER_GEMINI:
             contents = [
@@ -358,7 +429,7 @@ class LLMProviderChain:
             return httpx.Request(
                 "POST",
                 url,
-                params={"key": self.settings.gemini_api_key.get_secret_value()},
+                headers={"x-goog-api-key": self.settings.gemini_api_key.get_secret_value()},
                 json=payload,
             )
 
@@ -368,6 +439,13 @@ class LLMProviderChain:
             "temperature": self.settings.llm_temperature,
             "max_tokens": self.settings.llm_max_output_tokens,
         }
+        # Groq/OpenAI-compatible: omit tool fields when tools are disabled.
+        # Sending tool_choice="none" with no tools causes 400 on some providers.
+        if tools:
+            payload["tools"] = tools
+            if tool_choice is not None and tool_choice != "none":
+                payload["tool_choice"] = tool_choice
+        # When tool_choice is explicitly "none" or no tools are allowed, omit both keys.
         if provider == PROVIDER_GROQ:
             url = _GROQ_ENDPOINT
             headers = {
@@ -383,19 +461,63 @@ class LLMProviderChain:
     @staticmethod
     def _parse_response(
         provider: str, payload: dict[str, Any]
-    ) -> tuple[str, int, int]:
+    ) -> tuple[str, int, int, list[ProviderToolCall]]:
         if provider == PROVIDER_GEMINI:
             candidates = payload["candidates"]
             parts = candidates[0]["content"]["parts"]
-            text = "".join(str(part.get("text", "")) for part in parts)
+            text = "".join(
+                (part.get("text") or "")
+                for part in parts
+                if isinstance(part, dict)
+            ).strip()
             usage = payload.get("usageMetadata") or {}
             prompt_tokens = int(usage.get("promptTokenCount", 0))
             completion_tokens = int(usage.get("candidatesTokenCount", 0))
-            return text, prompt_tokens, completion_tokens
+            if not text:
+                raise PermanentProviderError(provider, "empty response")
+            return text, prompt_tokens, completion_tokens, []
 
         choices = payload["choices"]
-        text = str(choices[0]["message"]["content"])
+        message = choices[0].get("message") or {}
+        content = message.get("content")
+        if isinstance(content, list):
+            text = "".join(
+                (part.get("text") or "") for part in content if isinstance(part, dict)
+            ).strip()
+        elif content is None or isinstance(content, str):
+            text = (content or "").strip()
+        else:
+            text = str(content).strip()
+        raw_tool_calls = message.get("tool_calls") or []
+        if not isinstance(raw_tool_calls, list):
+            raise TypeError("invalid tool calls")
+        tool_calls: list[ProviderToolCall] = []
+        for raw_call in raw_tool_calls:
+            if not isinstance(raw_call, dict):
+                raise TypeError("invalid tool call")
+            function = raw_call.get("function")
+            if not isinstance(function, dict):
+                raise TypeError("invalid tool function")
+            name = function.get("name")
+            raw_arguments = function.get("arguments", "{}")
+            if isinstance(raw_arguments, str):
+                arguments = json.loads(raw_arguments)
+            elif isinstance(raw_arguments, dict):
+                arguments = raw_arguments
+            else:
+                raise TypeError("invalid tool arguments")
+            if not isinstance(name, str) or not name or not isinstance(arguments, dict):
+                raise TypeError("invalid tool call")
+            tool_calls.append(
+                ProviderToolCall(
+                    id=str(raw_call.get("id") or ""),
+                    name=name,
+                    arguments=arguments,
+                )
+            )
         usage = payload.get("usage") or {}
         prompt_tokens = int(usage.get("prompt_tokens", 0))
         completion_tokens = int(usage.get("completion_tokens", 0))
-        return text, prompt_tokens, completion_tokens
+        if not text and not tool_calls:
+            raise PermanentProviderError(provider, "empty response")
+        return text, prompt_tokens, completion_tokens, tool_calls

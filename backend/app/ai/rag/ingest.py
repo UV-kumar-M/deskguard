@@ -283,7 +283,7 @@ def _embed_texts(texts: list[str], settings: Settings) -> list[list[float]]:
     }
     response = httpx.post(
         url,
-        params={"key": api_key},
+        headers={"x-goog-api-key": api_key},
         json=payload,
         timeout=settings.llm_timeout_seconds,
     )

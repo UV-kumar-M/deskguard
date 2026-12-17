@@ -15,7 +15,11 @@ from app.db.models import Base
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # Keep loggers created by the host application (e.g. Uvicorn) enabled.
+    # The default disable_existing_loggers=True silences Uvicorn's startup
+    # messages during FastAPI lifespan migrations, making a successful boot
+    # look like a hang.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 def _ensure_sqlite_parent_dir(database_url: str) -> None:
     """Create parent directory for file-backed SQLite URLs (skip :memory:)."""

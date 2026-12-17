@@ -44,6 +44,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
         alembic_cfg.set_main_option("sqlalchemy.url", settings.database_url)
         command.upgrade(alembic_cfg, "head")
+        # Alembic's logging config replaces root handlers; restore JSON logging.
+        configure_logging(settings.log_level)
         with SessionLocal() as db:
             seed_demo_data(db, settings)
         # Content-hash sync is idempotent; parse-only and instant when offline.

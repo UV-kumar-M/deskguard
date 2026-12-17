@@ -52,10 +52,13 @@ class JsonLogFormatter(logging.Formatter):
             "event",
             "status",
             "prompt_version",
+            "provider",
+            "model",
             "provider_used",
             "model_used",
             "fallback_used",
             "latency_ms",
+            "error_excerpt",
         ):
             value = getattr(record, key, None)
             if value is not None:
@@ -73,3 +76,6 @@ def configure_logging(level: str = "INFO") -> None:
     handler.setFormatter(JsonLogFormatter())
     # Replace handlers to avoid duplicate logs in reload/test contexts.
     root.handlers = [handler]
+    # Prevent third-party HTTP clients from logging full URLs (which may contain secrets).
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)

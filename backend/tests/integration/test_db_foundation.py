@@ -177,7 +177,7 @@ def test_seed_reset_recreates_rows_when_allowed(tmp_path: Path) -> None:
 
         with SessionLocal() as db:
             ticket = db.query(Ticket).filter(Ticket.ticket_code == "TKT-101").one()
-            assert ticket.title == "VPN access for remote work"
+            assert ticket.title == "Remote VPN access for Q4 client travel"
     finally:
         engine.dispose()
 

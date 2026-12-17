@@ -198,7 +198,7 @@ def test_negative_rbac_and_metrics(env) -> None:
     admin = _login(client, "admin@company.com")
 
     denied = client.post(
-        "/api/admin/tickets/TKT-101/decision",
+        "/api/admin/tickets/TKT-107/decision",
         headers=_h(alice),
         json={"decision": "APPROVED", "resolution_note": "nope"},
     )

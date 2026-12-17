@@ -12,12 +12,20 @@ from app.schemas.tickets import TicketDetail
 NonEmptyStr = StringConstraints(strip_whitespace=True, min_length=1)
 
 
+class ChatHistoryTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=2000)
+
+
 class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     message: str = Field(min_length=1)
     stream: bool = False
     non_streaming_fallback: bool = True
+    history: list[ChatHistoryTurn] = Field(default_factory=list, max_length=10)
 
     @field_validator("message")
     @classmethod
@@ -37,6 +45,16 @@ class Citation(BaseModel):
     score: float
 
 
+class TraceStep(BaseModel):
+    """Safe, non-sensitive record of one assistant tool invocation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool: str
+    status: str
+    latency_ms: float = 0.0
+
+
 class ProposedPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -44,6 +62,7 @@ class ProposedPayload(BaseModel):
     description: str
     category: TicketCategory
     priority: TicketPriority
+    policy_citation: str | None = Field(default=None, max_length=300)
 
 
 class ApprovalPrompt(BaseModel):
@@ -68,6 +87,7 @@ class ChatResponse(BaseModel):
     model_used: str = "offline-keyword"
     fallback_used: list[str] = Field(default_factory=list)
     latency_ms: float = 0.0
+    trace_steps: list[TraceStep] = Field(default_factory=list)
 
 
 class ChatApproveRequest(BaseModel):

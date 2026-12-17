@@ -44,12 +44,12 @@ class Settings(BaseSettings):
 
     # Providers & Models
     groq_api_key: SecretStr = SecretStr("")
-    groq_model_fast: str = Field(default="llama-3.1-8b-instant")
-    groq_model_strong: str = Field(default="llama-3.3-70b-versatile")
+    groq_model_fast: str = Field(default="openai/gpt-oss-20b")
+    groq_model_strong: str = Field(default="openai/gpt-oss-120b")
     openrouter_api_key: SecretStr = SecretStr("")
-    openrouter_model: str = Field(default="google/gemini-2.0-flash-exp:free")
+    openrouter_model: str = Field(default="openrouter/free")
     gemini_api_key: SecretStr = SecretStr("")
-    gemini_model: str = Field(default="gemini-2.0-flash")
+    gemini_model: str = Field(default="gemini-3.5-flash-lite")
     gemini_embedding_model: str = Field(default="gemini-embedding-001")
 
     # Estimated provider prices (USD per 1M tokens); tunable via .env, never logged.

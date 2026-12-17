@@ -40,6 +40,10 @@ def test_settings_defaults() -> None:
     assert settings.sqlite_path == "./data/deskguard.db"
     assert settings.chroma_dir == "./data/chromadb"
     assert settings.policy_docs_dir == "../data/policy_docs"
+    assert settings.groq_model_fast == "openai/gpt-oss-20b"
+    assert settings.groq_model_strong == "openai/gpt-oss-120b"
+    assert settings.gemini_model == "gemini-3.5-flash-lite"
+    assert settings.openrouter_model == "openrouter/free"
 
 
 def test_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:

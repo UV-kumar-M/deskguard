@@ -292,7 +292,7 @@ def _embed_query(query: str, settings: Settings) -> list[float]:
     }
     response = httpx.post(
         url,
-        params={"key": api_key},
+        headers={"x-goog-api-key": api_key},
         json=payload,
         timeout=settings.llm_timeout_seconds,
     )

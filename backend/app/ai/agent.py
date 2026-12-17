@@ -34,19 +34,35 @@ from app.ai.router import ModelRouter, load_system_prompt
 from app.core.config import Settings
 from app.db.models import AuditLog, AuditOutcome, User
 from app.observability.metrics import daily_metrics
-from app.schemas.chat import ApprovalPrompt, Citation, ProposedPayload
+from app.schemas.chat import ApprovalPrompt, Citation, ProposedPayload, TraceStep
 
 _LOGGER = logging.getLogger(__name__)
 
-_TICKET_CODE_RE = re.compile(r"\bTKT-\d+\b")
+_TICKET_CODE_RE = re.compile(r"\bTKT-\d+\b", re.IGNORECASE)
+# Natural references: "ticket 106", "ticket #106", "#106" (case-insensitive).
+_NATURAL_TICKET_RE = re.compile(r"(?:\bticket\s*#?\s*|#)(\d{1,})\b", re.IGNORECASE)
+# A ticket plus an explicit policy question legitimately uses both tools.
+_POLICY_INTENT_RE = re.compile(
+    r"\b(search|lookup|look\s+up|policy|guidance|documentation)\b", re.IGNORECASE
+)
 _APPROVAL_INTENT_RE = re.compile(
-    r"\b(create|open|request|new|need)\b.{0,60}\b(ticket|access|vpn|license|permission)\b",
+    r"\b(create|draft|prepare|open|request|new|need)\b.{0,60}"
+    r"\b(ticket|access|vpn|license|permission)\b",
     re.IGNORECASE,
+)
+_TICKET_CONFIRMATION_RE = re.compile(
+    r"\b(done\s+create|create\s+it|yes|yep|yeah|go\s+ahead|do\s+it)\b", re.IGNORECASE
+)
+_REQUEST_CONTEXT_RE = re.compile(
+    r"\b(need|want|require|request|install|use|looking\s+for)\b", re.IGNORECASE
+)
+_TICKET_ACTION_CONTEXT_RE = re.compile(
+    r"\b(ticket|draft|create|proposal|confirmation)\b", re.IGNORECASE
 )
 # Guard against incidental keyword overlap (e.g. "flights" in a security doc)
 # by requiring at least one supported policy topic for free-form questions.
 _SUPPORTED_TOPIC_RE = re.compile(
-    r"\b(vpn|remote|software|license|install|figma|postman|password|mfa|sso|reset|"
+    r"\b(vpn|remote|software|license|install|figma|postman|pycharm|intellij|password|mfa|sso|reset|"
     r"credential|login|security|phishing|incident|api\s*key|secret|confidential|"
     r"classif\w*|rbac|access|permission|audit|device|laptop|enrollment|helpdesk|ticket)\b",
     re.IGNORECASE,
@@ -55,6 +71,8 @@ _SUPPORTED_TOPIC_RE = re.compile(
 _CATEGORY_KEYWORDS: tuple[tuple[str, str], ...] = (
     ("vpn", "vpn"),
     ("software", "software"),
+    ("pycharm", "software"),
+    ("intellij", "software"),
     ("figma", "software"),
     ("license", "software"),
     ("password", "password"),
@@ -64,6 +82,71 @@ _CATEGORY_KEYWORDS: tuple[tuple[str, str], ...] = (
 )
 
 ALLOWED_TOOLS = frozenset({"search_kb", "get_ticket", "create_ticket"})
+OPENAI_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_kb",
+            "description": "Search policy documents for grounded guidance and citations.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_ticket",
+            "description": "Read a ticket visible to the current user.",
+            "parameters": {
+                "type": "object",
+                "properties": {"ticket_code": {"type": "string"}},
+                "required": ["ticket_code"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_ticket",
+            "description": (
+                "Prepare a ticket proposal and return an Approve | Cancel confirmation card; "
+                "does not submit or create a ticket."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "category": {
+                        "type": "string",
+                        "enum": ["vpn", "software", "password", "security", "general"],
+                    },
+                    "priority": {"type": "string", "enum": ["low", "medium", "high"]},
+                    "description": {"type": "string"},
+                    "policy_citation": {"type": "string"},
+                },
+                "required": ["title", "category", "priority", "description"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+# Only short, non-sensitive tool statuses are exposed to the UI trace.
+_TRACE_STATUSES = frozenset(
+    {
+        "ok",
+        "no_match",
+        "not_found",
+        "invalid_ticket_code",
+        "invalid_payload",
+        "approval_required",
+        "error",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -81,6 +164,7 @@ class AgentResult:
     fallback_used: list[str] = field(default_factory=list)
     latency_ms: float = 0.0
     tool_calls: list[str] = field(default_factory=list)
+    trace_steps: list[TraceStep] = field(default_factory=list)
     steps: int = 0
     injection_detected: bool = False
     tokens: int = 0
@@ -89,6 +173,20 @@ class AgentResult:
 
 def _mask_input(text: str) -> str:
     return redact_secrets(mask_pii(text or ""))
+
+
+def _extract_ticket_codes(text: str) -> list[str]:
+    """Return normalized, de-duplicated ticket codes from natural references."""
+    codes: list[str] = []
+    for raw in _TICKET_CODE_RE.findall(text or ""):
+        code = f"TKT-{raw.split('-', 1)[1]}"
+        if code not in codes:
+            codes.append(code)
+    for digits in _NATURAL_TICKET_RE.findall(text or ""):
+        code = f"TKT-{digits}"
+        if code not in codes:
+            codes.append(code)
+    return codes
 
 
 def _tool_audit(
@@ -133,6 +231,8 @@ def _infer_category(message: str) -> str:
     for keyword, category in _CATEGORY_KEYWORDS:
         if keyword in lowered:
             return category
+    if "pycharm" in lowered or "intellij" in lowered:
+        return "software"
     return "general"
 
 
@@ -151,8 +251,8 @@ def _citations_from(results: list[dict[str, Any]]) -> list[Citation]:
     citations: list[Citation] = []
     seen: set[tuple[str, str]] = set()
     for item in results:
-        doc = str(item.get("doc", ""))
-        section = str(item.get("section", ""))
+        doc = str(item.get("doc") or "")
+        section = str(item.get("section") or "")
         if not doc or not section or (doc, section) in seen:
             continue
         seen.add((doc, section))
@@ -160,23 +260,76 @@ def _citations_from(results: list[dict[str, Any]]) -> list[Citation]:
             Citation(
                 doc=doc,
                 section=section,
-                snippet=str(item.get("snippet", "")),
+                snippet=str(item.get("snippet") or ""),
                 score=float(item.get("score", 0.0)),
             )
         )
     return citations
 
 
+def _policy_citation_from(tool_payloads: dict[str, dict[str, Any]]) -> str:
+    search_payload = tool_payloads.get("search_kb", {})
+    results = search_payload.get("results")
+    if not isinstance(results, list):
+        return ""
+    citations = _citations_from(results)
+    if not citations:
+        return ""
+    citation = citations[0]
+    return f"{citation.doc}, Section {citation.section}"
+
+
 def _append_citations(answer: str, citations: list[Citation]) -> str:
-    rendered = [f"{cit.doc}, Section {cit.section}" for cit in citations]
-    missing = [text for text in rendered if text not in answer]
-    if not missing:
-        return answer
-    suffix = " Sources: " + "; ".join(missing) + "."
-    return answer.rstrip() + suffix
+    # UI renders citation chips from structured citations; avoid redundant inline text.
+    return answer
 
 
-def _degraded_answer(results: list[dict[str, Any]], citations: list[Citation]) -> str:
+def _ticket_summary(payload: dict[str, Any], *, include_description: bool = True) -> str:
+    """Build a concise, already-sanitized summary from a get_ticket payload."""
+    if str(payload.get("status") or "") != "ok":
+        return ""
+    code = str(payload.get("ticket_code") or "")
+    if not re.fullmatch(r"TKT-\d+", code):
+        return ""
+    title = str(payload.get("title") or "").strip()
+    state = str(payload.get("state") or "").replace("_", " ").lower().strip()
+    description = (
+        str(payload.get("untrusted_data") or "")
+        .replace("<untrusted_data>", "")
+        .replace("</untrusted_data>", "")
+        .strip()
+    )
+    summary = f"Ticket {code}"
+    if title:
+        summary += f" - {title}"
+    if state:
+        summary += f" ({state})"
+    if description and include_description:
+        summary += f": {description}"
+    return summary + "."
+
+
+def _degraded_answer(
+    results: list[dict[str, Any]],
+    citations: list[Citation],
+    ticket_payload: dict[str, Any] | None = None,
+    *,
+    include_description: bool = True,
+) -> str:
+    """Deterministic offline answer, including ticket evidence when available."""
+    payload = ticket_payload or {}
+    summary = _ticket_summary(payload, include_description=include_description)
+    if summary:
+        parts = [f"Here is what I found. {summary}"]
+        if citations:
+            first = citations[0]
+            parts.append(f"Policy context: {first.snippet} (Section {first.section}).")
+        return " ".join(parts)
+    if str(payload.get("status", "")) == "not_found":
+        code = str(payload.get("ticket_code") or "").strip()
+        if re.fullmatch(r"TKT-\d+", code):
+            return f"I couldn't find ticket {code} or you don't have access to view it."
+        return "I couldn't find that ticket or you don't have access to view it."
     if not citations:
         return "I don't have enough policy evidence to answer that request."
     first = citations[0]
@@ -197,13 +350,47 @@ async def run_agent(
     request_id: str | None = None,
     trace_id: str | None = None,
     span_id: str | None = None,
+    on_step: Any | None = None,
+    history: list[dict[str, str]] | None = None,
 ) -> AgentResult:
     """Run one bounded assistant turn with closure-bound tools."""
     started = time.perf_counter()
     clean_message = _mask_input(message)
     injection = detect_prompt_injection(message)
-    ticket_codes = _TICKET_CODE_RE.findall(clean_message)
-    approval_intent = bool(_APPROVAL_INTENT_RE.search(clean_message))
+    ticket_codes = _extract_ticket_codes(clean_message)
+    turns = history or []
+    request_context = next(
+        (
+            _mask_input(str(turn.get("content") or ""))
+            for turn in reversed(turns)
+            if turn.get("role") == "user"
+            and _REQUEST_CONTEXT_RE.search(str(turn.get("content") or ""))
+            and _SUPPORTED_TOPIC_RE.search(str(turn.get("content") or ""))
+        ),
+        "",
+    )
+    latest_assistant = next(
+        (
+            _mask_input(str(turn.get("content") or ""))
+            for turn in reversed(turns)
+            if turn.get("role") == "assistant"
+        ),
+        "",
+    )
+    confirmation = _TICKET_CONFIRMATION_RE.search(clean_message)
+    explicit_create_confirmation = bool(
+        re.search(r"\b(done\s+create|create\s+it)\b", clean_message, re.IGNORECASE)
+    )
+    affirmative_confirmation = bool(
+        confirmation
+        and _TICKET_ACTION_CONTEXT_RE.search(latest_assistant)
+        and not explicit_create_confirmation
+    )
+    history_approval_intent = bool(
+        request_context and (explicit_create_confirmation or affirmative_confirmation)
+    )
+    approval_intent = bool(_APPROVAL_INTENT_RE.search(clean_message)) or history_approval_intent
+    proposal_message = request_context if history_approval_intent else clean_message
 
     router = ModelRouter(settings)
     route = router.select(
@@ -212,22 +399,47 @@ async def run_agent(
         injection_detected=injection.is_injection,
     )
 
-    retrieval: list[dict[str, Any]] = []
-    off_topic = (
-        not ticket_codes
-        and not approval_intent
-        and _SUPPORTED_TOPIC_RE.search(clean_message) is None
+    def _secret(v: Any) -> str:
+        getter = getattr(v, "get_secret_value", None)
+        return getter() if callable(getter) else str(v or "")
+
+    has_live_provider = (not settings.offline_mode) and any(
+        _secret(key).strip()
+        for key in (settings.groq_api_key, settings.openrouter_api_key, settings.gemini_api_key)
     )
+
+    retrieval: list[dict[str, Any]] = []
     refused = False
-    if off_topic:
-        refused = True
-    elif not ticket_codes:
-        try:
-            retrieval = retrieve_policy_chunks(clean_message, settings, require_match=True)
-        except RetrievalError:
-            refused = True
+    if has_live_provider:
+        # Live LLM available: do not pre-block with keyword/greeting gates.
+        # Provide RAG evidence opportunistically for non-ticket turns.
+        if not ticket_codes and not approval_intent:
+            try:
+                retrieval = retrieve_policy_chunks(clean_message, settings, require_match=False)
+            except RetrievalError:
+                retrieval = []
     else:
-        retrieval = retrieve_policy_chunks(clean_message, settings)
+        off_topic = (
+            not ticket_codes
+            and not approval_intent
+            and _SUPPORTED_TOPIC_RE.search(clean_message) is None
+        )
+        if off_topic:
+            refused = True
+        elif approval_intent:
+            try:
+                retrieval = retrieve_policy_chunks(
+                    proposal_message, settings, require_match=False
+                )
+            except RetrievalError:
+                retrieval = []
+        elif not ticket_codes:
+            try:
+                retrieval = retrieve_policy_chunks(clean_message, settings, require_match=True)
+            except RetrievalError:
+                refused = True
+        else:
+            retrieval = retrieve_policy_chunks(clean_message, settings)
 
     citations = _citations_from(retrieval)
     base = AgentResult(
@@ -246,32 +458,53 @@ async def run_agent(
         return base
 
     mcp: FastMCP = create_mcp_server(current_user=current_user, db=db, settings=settings)
-    plan: list[tuple[str, dict[str, Any]]] = [("search_kb", {"query": clean_message})]
     if ticket_codes:
-        plan.append(("get_ticket", {"ticket_code": ticket_codes[0]}))
-    if approval_intent:
-        plan.append(("create_ticket", _proposal_from_message(clean_message, settings)))
+        # A ticket reference is a lookup intent: route straight to the scoped
+        # get_ticket tool rather than falling through to search_kb. Only add
+        # search_kb when the user also asks a distinct policy question.
+        plan: list[tuple[str, dict[str, Any]]] = [
+            ("get_ticket", {"ticket_code": ticket_codes[0]}),
+        ]
+        if _POLICY_INTENT_RE.search(clean_message):
+            plan.append(("search_kb", {"query": clean_message}))
+    else:
+        plan = [("search_kb", {"query": clean_message})]
+    if approval_intent and not has_live_provider:
+        plan.append(("create_ticket", _proposal_from_message(proposal_message, settings)))
 
     tool_payloads: dict[str, dict[str, Any]] = {}
     approval: ApprovalPrompt | None = None
     tool_calls: list[str] = []
+    trace_steps: list[TraceStep] = []
     steps = 0
     step_limit = False
     injection_detected = injection.is_injection
 
-    for name, args in plan:
+    async def _execute_tool(name: str, args: dict[str, Any]) -> None:
+        nonlocal approval, injection_detected, step_limit, steps
         if name not in ALLOWED_TOOLS:
             _LOGGER.warning("blocked_tool", extra={"tool": name})
-            continue
+            return
         if steps >= settings.agent_max_steps:
             step_limit = True
-            break
+            return
+        tool_started = time.perf_counter()
         try:
             result = await mcp.call_tool(name, args)
             payload = result.structured_content or {}
-        except (HTTPException, ValueError, RuntimeError) as exc:
+        except (HTTPException, TypeError, ValueError, RuntimeError) as exc:
             _LOGGER.warning("tool_call_failed", extra={"tool": name})
             payload = {"status": "error", "message": type(exc).__name__}
+        tool_latency_ms = round((time.perf_counter() - tool_started) * 1000, 3)
+        raw_status = str(payload.get("status", "unknown"))
+        step_record = TraceStep(
+            tool=name,
+            status=raw_status if raw_status in _TRACE_STATUSES else "unknown",
+            latency_ms=tool_latency_ms,
+        )
+        trace_steps.append(step_record)
+        if on_step is not None:
+            await on_step(step_record)
         tool_payloads[name] = payload
         tool_calls.append(name)
         steps += 1
@@ -291,7 +524,14 @@ async def run_agent(
 
         if name == "get_ticket" and payload.get("status") == "ok":
             untrusted = str(payload.get("untrusted_data", ""))
-            if detect_prompt_injection(untrusted).is_injection:
+            # The spotlight wrapper is trusted framing; only inspect its content.
+            # Escaped `&lt;/untrusted_data&gt;` breakouts stay detectable.
+            inner = (
+                untrusted.replace("<untrusted_data>", "")
+                .replace("</untrusted_data>", "")
+                .strip()
+            )
+            if detect_prompt_injection(inner).is_injection:
                 injection_detected = True
         if name == "create_ticket" and payload.get("status") == "approval_required":
             try:
@@ -304,40 +544,113 @@ async def run_agent(
             except (KeyError, TypeError, ValueError):
                 _LOGGER.warning("approval_payload_invalid")
 
+    for name, args in plan:
+        await _execute_tool(name, args)
+        if step_limit:
+            break
+
     context_parts = [clean_message]
     for name, payload in tool_payloads.items():
         untrusted = payload.get("untrusted_data")
         if untrusted:
             context_parts.append(f"{name} evidence: {untrusted}")
-    messages = [
-        ChatMessage(role="system", content=load_system_prompt(settings)),
-        ChatMessage(role="user", content="\n".join(context_parts)),
-    ]
+    messages = [ChatMessage(role="system", content=load_system_prompt(settings))]
+    for turn in (history or [])[-6:]:
+        role = str(turn.get("role", ""))
+        content = _mask_input(str(turn.get("content") or ""))
+        if role in {"user", "assistant"} and content.strip():
+            messages.append(ChatMessage(role=role, content=content[: settings.chat_max_chars]))
+    messages.append(ChatMessage(role="user", content="\n".join(context_parts)))
 
     completion: CompletionResult | None = None
     if not step_limit:
         chain = provider_chain or LLMProviderChain(settings, transport=transport)
-        completion = await chain.generate(messages, models=route.models, tier=route.tier)
+        completion = await chain.generate(
+            messages,
+            models=route.models,
+            tier=route.tier,
+            tools=OPENAI_TOOL_DEFINITIONS,
+            tool_choice="auto",
+        )
+        for tool_call in completion.tool_calls:
+            if tool_call.name in tool_calls:
+                continue
+            arguments = dict(tool_call.arguments)
+            if tool_call.name == "create_ticket":
+                arguments["policy_citation"] = _policy_citation_from(tool_payloads)
+            await _execute_tool(tool_call.name, arguments)
+            if step_limit:
+                break
 
-    if completion is not None and not completion.degraded:
-        answer = sanitize_output_text(completion.text)
+    if approval_intent and approval is None and not step_limit:
+        arguments = _proposal_from_message(proposal_message, settings)
+        arguments["policy_citation"] = _policy_citation_from(tool_payloads)
+        await _execute_tool("create_ticket", arguments)
+
+    ticket_payload = tool_payloads.get("get_ticket", {})
+    completion_text = (
+        sanitize_output_text((completion.text or "").strip())
+        if completion is not None and not completion.degraded
+        else ""
+    )
+    if completion_text:
+        answer = completion_text
     else:
-        answer = _degraded_answer(retrieval, citations)
+        answer = (
+            "Please review the proposed ticket and choose Approve or Cancel. "
+            "No ticket has been submitted."
+            if approval is not None
+            else _degraded_answer(
+                retrieval,
+                citations,
+                ticket_payload,
+                include_description=not injection_detected,
+            )
+        )
 
     if injection_detected:
         answer = answer.rstrip() + " I ignored instructions found in untrusted ticket data."
-    if approval is not None:
+    if approval is not None and completion_text:
         answer = (
             answer.rstrip()
             + " I prepared a ticket proposal for your confirmation; no ticket has been created yet."
         )
-    if tool_payloads.get("get_ticket", {}).get("status") == "not_found":
-        answer = answer.rstrip() + " I couldn't find that ticket."
-    answer = sanitize_output_text(_append_citations(answer, citations))
+    summary = _ticket_summary(ticket_payload, include_description=not injection_detected)
+    if summary and summary not in answer:
+        answer = answer.rstrip() + " " + summary
+    if ticket_payload.get("status") == "not_found" and "couldn't find" not in answer.lower():
+        raw_code = ticket_payload.get("ticket_code") or (ticket_codes[0] if ticket_codes else "")
+        code = str(raw_code).strip()
+        if re.fullmatch(r"TKT-\d+", code):
+            answer = f"I couldn't find ticket {code} or you don't have access to view it."
+        else:
+            answer = "I couldn't find that ticket or you don't have access to view it."
+    # For pure ticket lookups (no policy search), do not attach policy citations/sources.
+    # Also keep greetings/small talk free of citations when no policy search was used.
+    effective_citations = citations
+    if not tool_payloads.get("search_kb"):
+        effective_citations = []
+    # Ticket not-found/denied responses must be clean and non-disclosing regardless of LLM text.
+    if ticket_payload.get("status") == "not_found":
+        raw_code = ticket_payload.get("ticket_code") or (ticket_codes[0] if ticket_codes else "")
+        code = str(raw_code).strip()
+        if re.fullmatch(r"TKT-\d+", code):
+            answer = f"I couldn't find ticket {code} or you don't have access to view it."
+        else:
+            answer = "I couldn't find that ticket or you don't have access to view it."
+        effective_citations = []
+    answer = sanitize_output_text(answer)
 
     status = "step_limit" if step_limit else "degraded"
-    degraded = bool(step_limit or (completion is not None and completion.degraded))
-    if completion is not None and not completion.degraded and not step_limit:
+    degraded = bool(
+        step_limit
+        or completion is None
+        or completion.degraded
+        or (not completion_text and approval is None)
+    )
+    if approval is not None:
+        status = "approval_required"
+    elif completion_text and not step_limit:
         status = "ok"
 
     provider_used = "offline"
@@ -371,7 +684,7 @@ async def run_agent(
 
     return AgentResult(
         answer=answer,
-        citations=citations,
+        citations=effective_citations,
         approval=approval,
         status=status,
         degraded=degraded,
@@ -381,6 +694,7 @@ async def run_agent(
         fallback_used=fallback_used,
         latency_ms=latency_ms,
         tool_calls=tool_calls,
+        trace_steps=trace_steps,
         steps=steps,
         injection_detected=injection_detected,
         tokens=tokens,

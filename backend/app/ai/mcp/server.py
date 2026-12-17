@@ -86,8 +86,12 @@ def create_mcp_server(current_user: User, db: Session, settings: Settings) -> Fa
         description: str,
         category: str,
         priority: str,
+        policy_citation: str = "",
     ) -> dict[str, Any]:
         """Create a pending approval only; never write a ticket directly."""
+        citation = policy_citation.strip()
+        if citation and len(citation) > 300:
+            return {"status": "invalid_payload", "message": "Invalid ticket proposal."}
         try:
             proposal = TicketCreateRequest(
                 title=title,
@@ -102,16 +106,22 @@ def create_mcp_server(current_user: User, db: Session, settings: Settings) -> Fa
         pending = create_pending_approval(
             db,
             user=current_user,
-            proposed_payload=proposal.model_dump(mode="json"),
+            proposed_payload={
+                **proposal.model_dump(mode="json"),
+                **({"policy_citation": citation} if citation else {}),
+            },
             raw_token=raw_token,
             settings=settings,
         )
+        proposed_payload = proposal.model_dump(mode="json")
+        if citation:
+            proposed_payload["policy_citation"] = citation
         return {
             "status": "approval_required",
             "approval_id": pending.approval.id,
             "token": raw_token,
             "expires_at": pending.approval.expires_at.isoformat(),
-            "proposed_payload": proposal.model_dump(mode="json"),
+            "proposed_payload": proposed_payload,
         }
 
     return mcp

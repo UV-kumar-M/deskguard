@@ -18,6 +18,7 @@ This repository is a small, auditable DeskGuard capstone. Keep changes minimal, 
 - **Windows Python commands:** always use `uv run python -m <module>` (ruff, pytest, alembic, uvicorn, bandit, pip_audit, app modules).
 - **No magic numbers:** tunable thresholds/timeouts/retries/limits/TTLs live in `backend/app/core/config.py` and `.env` (pydantic-settings).
 - **Config/secrets:** load via pydantic-settings; use `SecretStr` for secrets (API keys, `SECRET_KEY`, passwords where applicable). Never log secret values.
+- **API key transport/logging:** always pass provider API keys in HTTP headers (never URL query parameters). Keep `httpx`/`httpcore` logging at `WARNING` or higher so request URLs/headers cannot leak secrets.
 - **DTOs/contracts:** strict Pydantic v2 DTOs with `extra="forbid"`. API errors use RFC 9457 `application/problem+json`.
 - **Citations:** policy citations must be rendered as `Section X.Y` (never use the section symbol).
 - **Database:** SQLite with WAL and foreign keys ON. Alembic migrations use `render_as_batch=True`.
