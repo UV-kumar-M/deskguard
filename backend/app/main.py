@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -12,21 +15,55 @@ from app.core.config import get_settings
 from app.core.errors import problem_details, register_exception_handlers
 from app.db.session import SessionLocal, check_database_connection
 from app.observability.logging import clear_log_context, configure_logging, set_log_context
+from app.observability.metrics import daily_metrics
 from app.observability.otel import get_current_trace_ids, new_request_id, start_span
+from app.routers import admin as admin_router
 from app.routers import auth as auth_router
+from app.routers import chat as chat_router
+from app.routers import metrics as metrics_router
+from app.routers import tickets as tickets_router
 
 settings = get_settings()
 configure_logging(settings.log_level)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title=settings.app_name)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Run offline-safe startup tasks: migrations + idempotent seed."""
+    # Alembic migrations are the source of truth; tests create metadata directly.
+    try:
+        from alembic.config import Config
+
+        from alembic import command
+        from app.db.seed import seed_demo_data
+
+        backend_dir = Path(__file__).resolve().parents[1]
+        alembic_cfg = Config(str(backend_dir / "alembic.ini"))
+        alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+        alembic_cfg.set_main_option("sqlalchemy.url", settings.database_url)
+        command.upgrade(alembic_cfg, "head")
+        with SessionLocal() as db:
+            seed_demo_data(db, settings)
+    except Exception:
+        # Startup must fail closed: do not serve an uninitialized app.
+        logger.exception("startup_failed")
+        raise
+    yield
+
+
+app = FastAPI(title=settings.app_name, lifespan=lifespan)
 register_exception_handlers(app)
 app.include_router(auth_router.router)
+app.include_router(tickets_router.router)
+app.include_router(chat_router.router)
+app.include_router(admin_router.router)
+app.include_router(metrics_router.router)
 
 
 @app.middleware("http")
 async def request_context_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
-    """Attach request/trace/span IDs and emit a safe structured access log."""
+    """Attach request/trace/span IDs, record metrics, and emit safe access logs."""
     request_id = request.headers.get("X-Request-ID") or new_request_id()
     request.state.request_id = request_id
     start = time.perf_counter()
@@ -43,10 +80,12 @@ async def request_context_middleware(request: Request, call_next):  # type: igno
             trace_id=request.state.trace_id,
             span_id=request.state.span_id,
         )
+        status_code = 500
+        provider: str | None = None
         try:
             response = await call_next(request)
+            status_code = response.status_code
         except Exception:
-            # Exception handlers will format the response; log safely here.
             logger.exception(
                 "request_failed",
                 extra={
@@ -57,8 +96,14 @@ async def request_context_middleware(request: Request, call_next):  # type: igno
             )
             clear_log_context()
             raise
+        finally:
+            duration_ms = round((time.perf_counter() - start) * 1000, 3)
+            daily_metrics.record_request(
+                latency_ms=duration_ms,
+                is_error=status_code >= 400,
+                provider=provider,
+            )
 
-        duration_ms = round((time.perf_counter() - start) * 1000, 3)
         response.headers["X-Request-ID"] = request_id
         if request.state.trace_id:
             response.headers["X-Trace-ID"] = request.state.trace_id
@@ -70,11 +115,9 @@ async def request_context_middleware(request: Request, call_next):  # type: igno
                 "event": "request_complete",
                 "method": request.method,
                 "path": request.url.path,
-                "status_code": response.status_code,
+                "status_code": status_code,
             },
         )
-        # Avoid logging bodies/headers; duration can be useful but keep minimal in message.
-        _ = duration_ms
         clear_log_context()
         return response
 
