@@ -18,8 +18,7 @@ def test_password_hash_and_verify() -> None:
 
 
 def test_jwt_round_trip() -> None:
-    token = create_access_token(subject=42, role="employee", expires_minutes=5)
+    token = create_access_token(subject=42, expires_minutes=5)
     payload = decode_access_token(token)
     assert payload["sub"] == "42"
-    assert payload["role"] == "employee"
     assert "exp" in payload

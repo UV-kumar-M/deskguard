@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from logging.config import fileConfig
+from pathlib import Path
 
 from sqlalchemy import engine_from_config, pool
+from sqlalchemy.engine.url import make_url
 
 from alembic import context
 from app.core.config import get_settings
@@ -15,11 +17,29 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
+def _ensure_sqlite_parent_dir(database_url: str) -> None:
+    """Create parent directory for file-backed SQLite URLs (skip :memory:)."""
+    url = make_url(database_url)
+    if not url.drivername.startswith("sqlite"):
+        return
+    database = url.database
+    if not database or database == ":memory:":
+        return
+    db_path = Path(database)
+    parent = db_path.parent
+    if str(parent) and str(parent) != ".":
+        parent.mkdir(parents=True, exist_ok=True)
+
+
 # Prefer an explicit non-default URL (used by tests/CI); otherwise use app settings.
 configured_url = config.get_main_option("sqlalchemy.url")
 default_ini_url = "sqlite:///./data/deskguard.db"
 if not configured_url or configured_url == default_ini_url:
     config.set_main_option("sqlalchemy.url", get_settings().database_url)
+
+resolved_url = config.get_main_option("sqlalchemy.url")
+if resolved_url:
+    _ensure_sqlite_parent_dir(resolved_url)
 
 target_metadata = Base.metadata
 

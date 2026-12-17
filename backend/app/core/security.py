@@ -27,14 +27,13 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def create_access_token(subject: str | int, role: str, expires_minutes: int | None = None) -> str:
-    """Create a signed JWT access token."""
+def create_access_token(subject: str | int, expires_minutes: int | None = None) -> str:
+    """Create a signed JWT access token (sub=user.id, exp from config)."""
     settings = get_settings()
-    expire_minutes = expires_minutes or settings.jwt_expire_minutes
+    expire_minutes = expires_minutes if expires_minutes is not None else settings.jwt_expire_minutes
     now = datetime.now(UTC)
     payload: dict[str, Any] = {
         "sub": str(subject),
-        "role": role,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=expire_minutes)).timestamp()),
     }
