@@ -52,11 +52,24 @@ class Settings(BaseSettings):
     gemini_model: str = Field(default="gemini-2.0-flash")
     gemini_embedding_model: str = Field(default="gemini-embedding-001")
 
+    # Estimated provider prices (USD per 1M tokens); tunable via .env, never logged.
+    groq_fast_prompt_usd_per_1m: float = Field(default=0.05, ge=0)
+    groq_fast_completion_usd_per_1m: float = Field(default=0.08, ge=0)
+    groq_strong_prompt_usd_per_1m: float = Field(default=0.59, ge=0)
+    groq_strong_completion_usd_per_1m: float = Field(default=0.79, ge=0)
+    openrouter_prompt_usd_per_1m: float = Field(default=0.0, ge=0)
+    openrouter_completion_usd_per_1m: float = Field(default=0.0, ge=0)
+    gemini_prompt_usd_per_1m: float = Field(default=0.0, ge=0)
+    gemini_completion_usd_per_1m: float = Field(default=0.075, ge=0)
+
     # Reliability & Limits
     llm_timeout_seconds: float = Field(default=20.0, gt=0)
     llm_max_retries: int = Field(default=2, ge=0, le=10)
     llm_retry_base_seconds: float = Field(default=0.5, gt=0)
     llm_retry_max_seconds: float = Field(default=8.0, gt=0)
+    llm_retry_after_max_seconds: float = Field(default=60.0, gt=0)
+    llm_temperature: float = Field(default=0.2, ge=0, le=2)
+    llm_max_output_tokens: int = Field(default=512, ge=1)
     cb_failure_threshold: int = Field(default=3, ge=1)
     cb_recovery_seconds: int = Field(default=30, ge=1)
     rate_limit_requests: int = Field(default=30, ge=1)
@@ -64,8 +77,11 @@ class Settings(BaseSettings):
 
     # Agent, Approval & RAG
     agent_max_steps: int = Field(default=6, ge=1, le=20)
+    agent_title_max_chars: int = Field(default=200, ge=1)
     approval_ttl_minutes: int = Field(default=10, ge=1, le=120)
+    approval_token_bytes: int = Field(default=32, ge=16)
     chat_max_chars: int = Field(default=2000, ge=1, le=10000)
+    router_strong_message_chars: int = Field(default=240, ge=1)
     rag_top_k: int = Field(default=4, ge=1, le=20)
     rag_min_score: float = Field(default=0.2, ge=0.0, le=1.0)
     rag_chunk_max_chars: int = Field(default=1200, ge=200)

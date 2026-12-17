@@ -1,32 +1,64 @@
-﻿"""Chat routes (REST shell; AI agent wired in Phase 2)."""
+﻿"""Chat routes: SSE/JSON assistant responses plus approval confirmation."""
 
 from __future__ import annotations
 
+import json
+import logging
+from collections.abc import AsyncIterator
+
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.ai.agent import AgentResult, run_agent
+from app.ai.providers import SAFE_FALLBACK_TEXT
 from app.core.config import Settings, get_settings
 from app.core.rate_limit import enforce_user_rate_limit
 from app.core.rbac import get_current_user
 from app.db.models import User
 from app.db.session import get_db
+from app.observability.otel import start_span
 from app.schemas.chat import ChatApproveRequest, ChatApproveResponse, ChatRequest, ChatResponse
 from app.schemas.tickets import TicketDetail
 from app.services.approval_service import confirm_approval
 
+_LOGGER = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 
+def _to_response(result: AgentResult) -> ChatResponse:
+    return ChatResponse(
+        answer=result.answer,
+        citations=result.citations,
+        approval=result.approval,
+        status=result.status,
+        degraded=result.degraded,
+        prompt_version=result.prompt_version,
+        provider_used=result.provider_used,
+        model_used=result.model_used,
+        fallback_used=result.fallback_used,
+        latency_ms=result.latency_ms,
+    )
+
+
+async def _sse_events(response: ChatResponse) -> AsyncIterator[str]:
+    token = json.dumps({"text": response.answer}, ensure_ascii=False)
+    yield f"event: token\ndata: {token}\n\n"
+    metadata = json.dumps(response.model_dump(mode="json"), ensure_ascii=False)
+    yield f"event: metadata\ndata: {metadata}\n\n"
+
+
 @router.post("", response_model=ChatResponse)
-def chat_endpoint(
+async def chat_endpoint(
     payload: ChatRequest,
     request: Request,
+    db: Session = Depends(get_db),  # noqa: B008
     _: None = Depends(enforce_user_rate_limit),  # noqa: B008
-    _current_user: User = Depends(get_current_user),  # noqa: B008
+    current_user: User = Depends(get_current_user),  # noqa: B008
     settings: Settings = Depends(get_settings),  # noqa: B008
-) -> ChatResponse:
-    _ = request
-    # Enforce max length explicitly (validator also strips) so behavior is clear.
+) -> ChatResponse | StreamingResponse:
+    """Answer a chat turn, streaming SSE when requested and JSON otherwise."""
     if len(payload.message) > settings.chat_max_chars:
         raise HTTPException(
             status_code=422,
@@ -43,18 +75,55 @@ def chat_endpoint(
             },
         )
 
-    # Phase 2 wires the real agent/RAG/MCP. This shell enforces auth/rate limit/validation.
-    return ChatResponse(
-        answer="Chat assistant is not configured in this phase. Please use manual ticket creation.",
-        citations=[],
-        approval=None,
-        status="degraded",
-        degraded=True,
-        prompt_version=settings.prompt_version,
-        model_used="offline-unavailable",
-        fallback_used=[],
-        latency_ms=0.0,
+    try:
+        with start_span("assistant.generate") as span:
+            result = await run_agent(
+                payload.message,
+                current_user=current_user,
+                db=db,
+                settings=settings,
+                request_id=getattr(request.state, "request_id", None),
+                trace_id=getattr(request.state, "trace_id", None),
+                span_id=getattr(request.state, "span_id", None),
+            )
+            span.set_attribute("assistant.prompt_version", result.prompt_version)
+            span.set_attribute("assistant.provider_used", result.provider_used)
+            span.set_attribute("assistant.model_used", result.model_used)
+            span.set_attribute("assistant.fallback_used", ",".join(result.fallback_used))
+            span.set_attribute("assistant.latency_ms", result.latency_ms)
+    except Exception:
+        # Fail closed with a safe response; never echo payload or provider secrets.
+        _LOGGER.error("chat_agent_failed", extra={"event": "chat_agent_failed"})
+        result = AgentResult(
+            answer=SAFE_FALLBACK_TEXT,
+            status="degraded",
+            degraded=True,
+            prompt_version=settings.prompt_version,
+        )
+
+    response = _to_response(result)
+    _LOGGER.info(
+        "assistant_response",
+        extra={
+            "event": "assistant_response",
+            "status": response.status,
+            "prompt_version": response.prompt_version,
+            "provider_used": response.provider_used,
+            "model_used": response.model_used,
+            "fallback_used": ",".join(response.fallback_used),
+            "latency_ms": response.latency_ms,
+        },
     )
+    wants_stream = payload.stream or "text/event-stream" in request.headers.get(
+        "accept", ""
+    ).lower()
+    if wants_stream:
+        return StreamingResponse(
+            _sse_events(response),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+    return response
 
 
 @router.post("/approve", response_model=ChatApproveResponse)

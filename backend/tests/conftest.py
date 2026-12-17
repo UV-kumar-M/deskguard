@@ -57,3 +57,13 @@ def api_client() -> TestClient:
     from app.main import app
 
     return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def reset_circuit_breakers() -> Generator[None, None, None]:
+    """Keep per-provider circuit breakers isolated between offline tests."""
+    from app.ai.providers import reset_circuit_breakers as _reset
+
+    _reset()
+    yield
+    _reset()

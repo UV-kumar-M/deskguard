@@ -36,6 +36,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         from alembic.config import Config
 
         from alembic import command
+        from app.ai.rag.ingest import ingest_policy_docs
         from app.db.seed import seed_demo_data
 
         backend_dir = Path(__file__).resolve().parents[1]
@@ -45,6 +46,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         command.upgrade(alembic_cfg, "head")
         with SessionLocal() as db:
             seed_demo_data(db, settings)
+        # Content-hash sync is idempotent; parse-only and instant when offline.
+        ingest_policy_docs(settings)
     except Exception:
         # Startup must fail closed: do not serve an uninitialized app.
         logger.exception("startup_failed")

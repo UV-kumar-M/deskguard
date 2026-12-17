@@ -45,7 +45,18 @@ class JsonLogFormatter(logging.Formatter):
         }
         payload.update(get_log_context())
         # Include safe extras when present (never secrets).
-        for key in ("path", "method", "status_code", "event"):
+        for key in (
+            "path",
+            "method",
+            "status_code",
+            "event",
+            "status",
+            "prompt_version",
+            "provider_used",
+            "model_used",
+            "fallback_used",
+            "latency_ms",
+        ):
             value = getattr(record, key, None)
             if value is not None:
                 payload[key] = value

@@ -64,6 +64,7 @@ class ChatResponse(BaseModel):
     status: str = "ok"
     degraded: bool = False
     prompt_version: str = "assistant_v1"
+    provider_used: str = "offline"
     model_used: str = "offline-keyword"
     fallback_used: list[str] = Field(default_factory=list)
     latency_ms: float = 0.0

@@ -1,0 +1,401 @@
+"""Multi-provider LLM adapters with retry, circuit breaker, and safe fallback.
+
+Pipeline: Groq -> OpenRouter -> Gemini. All HTTP traffic goes through an
+injectable ``httpx.AsyncBaseTransport`` so offline tests never touch the network.
+Secrets are only ever placed in request headers/query strings and are never
+included in log records or error messages.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import threading
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt
+from tenacity.wait import wait_random_exponential
+
+from app.core.config import Settings
+
+_LOGGER = logging.getLogger(__name__)
+
+PROVIDER_GROQ = "groq"
+PROVIDER_OPENROUTER = "openrouter"
+PROVIDER_GEMINI = "gemini"
+PROVIDER_OFFLINE = "offline"
+
+PROVIDER_ORDER: tuple[str, ...] = (PROVIDER_GROQ, PROVIDER_OPENROUTER, PROVIDER_GEMINI)
+
+_GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+_OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+_GEMINI_ENDPOINT = (
+    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+)
+_RETRY_AFTER_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*$")
+
+SAFE_FALLBACK_TEXT = (
+    "I'm temporarily unable to reach my reasoning providers. I can still answer policy "
+    "questions from the local policy index; please try again shortly."
+)
+
+
+class ProviderError(Exception):
+    """Base class for provider failures (carries no secret material)."""
+
+
+class TransientProviderError(ProviderError):
+    """Retryable 429/5xx/timeout failure."""
+
+    def __init__(
+        self,
+        provider: str,
+        status: int | None = None,
+        *,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(f"transient failure for {provider}")
+        self.provider = provider
+        self.status = status
+        self.retry_after = retry_after
+
+
+class PermanentProviderError(ProviderError):
+    """Non-retryable configuration/parse/auth failure."""
+
+    def __init__(self, provider: str, reason: str):
+        super().__init__(f"{provider}: {reason}")
+        self.provider = provider
+        self.reason = reason
+
+
+class CircuitOpenError(ProviderError):
+    """Raised internally when a provider's circuit breaker is open."""
+
+    def __init__(self, provider: str):
+        super().__init__(f"circuit open for {provider}")
+        self.provider = provider
+
+
+@dataclass(frozen=True, slots=True)
+class ChatMessage:
+    """A single chat message passed to a provider."""
+
+    role: str
+    content: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"role": self.role, "content": self.content}
+
+
+@dataclass(slots=True)
+class CompletionResult:
+    """Provider response plus reliability metadata for the agent/router."""
+
+    text: str
+    provider: str
+    model: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    latency_ms: float = 0.0
+    fallback_used: list[str] = field(default_factory=list)
+    degraded: bool = False
+    provider_errors: list[str] = field(default_factory=list)
+
+    @property
+    def total_tokens(self) -> int:
+        return max(0, self.prompt_tokens) + max(0, self.completion_tokens)
+
+
+@dataclass(slots=True)
+class _CircuitBreaker:
+    """Per-provider closed/open/half-open breaker driven by an injectable clock."""
+
+    failure_threshold: int
+    recovery_seconds: float
+    failures: int = 0
+    opened_at: float | None = None
+
+    def is_open(self, now: float) -> bool:
+        if self.opened_at is None:
+            return False
+        if now - self.opened_at >= self.recovery_seconds:
+            # Half-open: allow one probe; failures re-open immediately.
+            self.opened_at = None
+            return False
+        return True
+
+    def record_success(self) -> None:
+        self.failures = 0
+        self.opened_at = None
+
+    def record_failure(self, now: float) -> None:
+        self.failures += 1
+        if self.failures >= self.failure_threshold:
+            self.opened_at = now
+
+
+_breakers: dict[str, _CircuitBreaker] = {}
+_breakers_lock = threading.Lock()
+
+
+def reset_circuit_breakers() -> None:
+    """Clear breaker state (test helper and safe runtime reset)."""
+    with _breakers_lock:
+        _breakers.clear()
+
+
+def _breaker(settings: Settings, provider: str) -> _CircuitBreaker:
+    with _breakers_lock:
+        breaker = _breakers.get(provider)
+        if breaker is None:
+            breaker = _CircuitBreaker(
+                failure_threshold=settings.cb_failure_threshold,
+                recovery_seconds=float(settings.cb_recovery_seconds),
+            )
+            _breakers[provider] = breaker
+        return breaker
+
+
+def _parse_retry_after(value: str | None, *, max_seconds: float) -> float | None:
+    if not value:
+        return None
+    match = _RETRY_AFTER_RE.match(value)
+    if match is None:
+        return None
+    return min(float(match.group(1)), max_seconds)
+
+
+class LLMProviderChain:
+    """Ordered provider chain with tenacity retries and per-provider breakers."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        now_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.transport = transport
+        self.now_fn = now_fn
+        self.sleep_fn = sleep_fn or asyncio.sleep
+
+    async def generate(
+        self,
+        messages: list[ChatMessage],
+        *,
+        models: Mapping[str, str] | None = None,
+        tier: str = "cheap",
+    ) -> CompletionResult:
+        """Return the first successful completion, or a safe degraded result."""
+        if not messages:
+            return self._degraded([])
+
+        started = time.perf_counter()
+        fallback_used: list[str] = []
+        errors: list[str] = []
+        selected_models = dict(models or {})
+
+        for provider in PROVIDER_ORDER:
+            if not self._configured(provider):
+                continue
+            breaker = _breaker(self.settings, provider)
+            if breaker.is_open(self.now_fn()):
+                errors.append(provider)
+                fallback_used.append(provider)
+                _LOGGER.warning("provider_circuit_open", extra={"provider": provider})
+                continue
+
+            model = selected_models.get(provider) or self._default_model(provider, tier)
+            try:
+                result = await self._with_retry(provider, model, messages)
+            except ProviderError:
+                breaker.record_failure(self.now_fn())
+                errors.append(provider)
+                fallback_used.append(provider)
+                _LOGGER.warning("provider_failed", extra={"provider": provider})
+                continue
+
+            breaker.record_success()
+            result.fallback_used = list(fallback_used)
+            result.provider_errors = errors
+            result.latency_ms = round((time.perf_counter() - started) * 1000, 3)
+            return result
+
+        degraded = self._degraded(fallback_used)
+        degraded.provider_errors = errors
+        degraded.latency_ms = round((time.perf_counter() - started) * 1000, 3)
+        return degraded
+
+    def _degraded(self, attempted: list[str]) -> CompletionResult:
+        return CompletionResult(
+            text=SAFE_FALLBACK_TEXT,
+            provider=PROVIDER_OFFLINE,
+            model="offline-safe-fallback",
+            degraded=True,
+            fallback_used=list(attempted),
+        )
+
+    def _configured(self, provider: str) -> bool:
+        if self.settings.offline_mode:
+            return False
+        key = {
+            PROVIDER_GROQ: self.settings.groq_api_key,
+            PROVIDER_OPENROUTER: self.settings.openrouter_api_key,
+            PROVIDER_GEMINI: self.settings.gemini_api_key,
+        }[provider]
+        return bool(key.get_secret_value().strip())
+
+    def _default_model(self, provider: str, tier: str) -> str:
+        if provider == PROVIDER_GROQ:
+            return (
+                self.settings.groq_model_strong
+                if tier == "strong"
+                else self.settings.groq_model_fast
+            )
+        if provider == PROVIDER_OPENROUTER:
+            return self.settings.openrouter_model
+        return self.settings.gemini_model
+
+    async def _with_retry(
+        self,
+        provider: str,
+        model: str,
+        messages: list[ChatMessage],
+    ) -> CompletionResult:
+        def wait(retry_state: Any) -> float:
+            exc = retry_state.outcome.exception() if retry_state.outcome is not None else None
+            if isinstance(exc, TransientProviderError) and exc.retry_after is not None:
+                return exc.retry_after
+            return wait_random_exponential(
+                multiplier=self.settings.llm_retry_base_seconds,
+                max=self.settings.llm_retry_max_seconds,
+            )(retry_state)
+
+        retrying = AsyncRetrying(
+            stop=stop_after_attempt(self.settings.llm_max_retries + 1),
+            wait=wait,
+            retry=retry_if_exception_type(TransientProviderError),
+            sleep=self.sleep_fn,
+            reraise=True,
+        )
+        async for attempt in retrying:
+            with attempt:
+                return await self._request_once(provider, model, messages)
+        raise PermanentProviderError(provider, "retry loop exhausted")
+
+    async def _request_once(
+        self,
+        provider: str,
+        model: str,
+        messages: list[ChatMessage],
+    ) -> CompletionResult:
+        request = self._build_request(provider, model, messages)
+        try:
+            async with httpx.AsyncClient(
+                transport=self.transport,
+                timeout=httpx.Timeout(self.settings.llm_timeout_seconds),
+            ) as client:
+                response = await client.send(request)
+        except httpx.TimeoutException as exc:
+            raise TransientProviderError(provider) from exc
+        except httpx.HTTPError as exc:
+            raise PermanentProviderError(provider, "http error") from exc
+
+        status = response.status_code
+        if status == 429 or status >= 500:
+            retry_after = _parse_retry_after(
+                response.headers.get("Retry-After"),
+                max_seconds=self.settings.llm_retry_after_max_seconds,
+            )
+            raise TransientProviderError(provider, status=status, retry_after=retry_after)
+        if status >= 400:
+            raise PermanentProviderError(provider, "request rejected")
+
+        try:
+            payload = response.json()
+            text, prompt_tokens, completion_tokens = self._parse_response(provider, payload)
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            raise PermanentProviderError(provider, "invalid response") from exc
+
+        return CompletionResult(
+            text=text,
+            provider=provider,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+
+    def _build_request(
+        self,
+        provider: str,
+        model: str,
+        messages: list[ChatMessage],
+    ) -> httpx.Request:
+        if provider == PROVIDER_GEMINI:
+            contents = [
+                {
+                    "role": "user" if msg.role == "user" else "model",
+                    "parts": [{"text": msg.content}],
+                }
+                for msg in messages
+            ]
+            payload: dict[str, Any] = {
+                "contents": contents,
+                "generationConfig": {
+                    "temperature": self.settings.llm_temperature,
+                    "maxOutputTokens": self.settings.llm_max_output_tokens,
+                },
+            }
+            url = _GEMINI_ENDPOINT.format(model=model)
+            return httpx.Request(
+                "POST",
+                url,
+                params={"key": self.settings.gemini_api_key.get_secret_value()},
+                json=payload,
+            )
+
+        payload = {
+            "model": model,
+            "messages": [msg.to_dict() for msg in messages],
+            "temperature": self.settings.llm_temperature,
+            "max_tokens": self.settings.llm_max_output_tokens,
+        }
+        if provider == PROVIDER_GROQ:
+            url = _GROQ_ENDPOINT
+            headers = {
+                "Authorization": f"Bearer {self.settings.groq_api_key.get_secret_value()}"
+            }
+        else:
+            url = _OPENROUTER_ENDPOINT
+            headers = {
+                "Authorization": f"Bearer {self.settings.openrouter_api_key.get_secret_value()}"
+            }
+        return httpx.Request("POST", url, headers=headers, json=payload)
+
+    @staticmethod
+    def _parse_response(
+        provider: str, payload: dict[str, Any]
+    ) -> tuple[str, int, int]:
+        if provider == PROVIDER_GEMINI:
+            candidates = payload["candidates"]
+            parts = candidates[0]["content"]["parts"]
+            text = "".join(str(part.get("text", "")) for part in parts)
+            usage = payload.get("usageMetadata") or {}
+            prompt_tokens = int(usage.get("promptTokenCount", 0))
+            completion_tokens = int(usage.get("candidatesTokenCount", 0))
+            return text, prompt_tokens, completion_tokens
+
+        choices = payload["choices"]
+        text = str(choices[0]["message"]["content"])
+        usage = payload.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens", 0))
+        completion_tokens = int(usage.get("completion_tokens", 0))
+        return text, prompt_tokens, completion_tokens
