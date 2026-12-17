@@ -33,7 +33,9 @@ from app.ai.rag.retriever import (
 from app.ai.router import ModelRouter, load_system_prompt
 from app.core.config import Settings
 from app.db.models import AuditLog, AuditOutcome, User
+from app.observability.logging import set_log_metadata
 from app.observability.metrics import daily_metrics
+from app.observability.otel import start_span
 from app.schemas.chat import ApprovalPrompt, Citation, ProposedPayload, TraceStep
 
 _LOGGER = logging.getLogger(__name__)
@@ -519,13 +521,41 @@ async def run_agent(
             step_limit = True
             return
         tool_started = time.perf_counter()
-        try:
-            result = await mcp.call_tool(name, args)
-            payload = result.structured_content or {}
-        except (HTTPException, TypeError, ValueError, RuntimeError) as exc:
-            _LOGGER.warning("tool_call_failed", extra={"tool": name})
-            payload = {"status": "error", "message": type(exc).__name__}
-        tool_latency_ms = round((time.perf_counter() - tool_started) * 1000, 3)
+        tool_metadata = {
+            "prompt_version": route.prompt_version,
+            "model_used": "pending",
+            "fallback_used": False,
+            "latency_ms": 0.0,
+        }
+        with start_span(
+            f"tool.{name}",
+            attributes={
+                "deskguard.request_id": request_id or "",
+                "deskguard.prompt_version": route.prompt_version,
+                "deskguard.model_used": "pending",
+                "deskguard.fallback_used": False,
+            },
+        ) as tool_span:
+            try:
+                result = await mcp.call_tool(name, args)
+                payload = result.structured_content or {}
+            except (HTTPException, TypeError, ValueError, RuntimeError) as exc:
+                _LOGGER.warning("tool_call_failed", extra={"tool": name})
+                payload = {"status": "error", "message": type(exc).__name__}
+            tool_latency_ms = round((time.perf_counter() - tool_started) * 1000, 3)
+            tool_metadata["latency_ms"] = tool_latency_ms
+            tool_span.set_attribute("deskguard.latency_ms", tool_latency_ms)
+            tool_span.set_attribute("deskguard.status", str(payload.get("status", "unknown")))
+            set_log_metadata(**tool_metadata)
+            _LOGGER.info(
+                "tool_call_complete",
+                extra={
+                    "event": "tool_call_complete",
+                    "tool": name,
+                    "status": str(payload.get("status", "unknown")),
+                    **tool_metadata,
+                },
+            )
         raw_status = str(payload.get("status", "unknown"))
         step_record = TraceStep(
             tool=name,
@@ -601,6 +631,8 @@ async def run_agent(
             tier=route.tier,
             tools=OPENAI_TOOL_DEFINITIONS,
             tool_choice="auto",
+            prompt_version=route.prompt_version,
+            request_id=request_id,
         )
         for tool_call in completion.tool_calls:
             if tool_call.name in tool_calls:

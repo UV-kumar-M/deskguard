@@ -2,8 +2,8 @@
 
 Pipeline: Groq -> OpenRouter -> Gemini. All HTTP traffic goes through an
 injectable ``httpx.AsyncBaseTransport`` so offline tests never touch the network.
-Secrets are only ever placed in request headers/query strings and are never
-included in log records or error messages.
+Secrets are only placed in request headers and never included in log records or
+error messages.
 """
 
 from __future__ import annotations
@@ -23,6 +23,8 @@ from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt
 from tenacity.wait import wait_random_exponential
 
 from app.core.config import Settings
+from app.observability.logging import set_log_metadata
+from app.observability.otel import start_span
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -44,28 +46,6 @@ SAFE_FALLBACK_TEXT = (
     "I'm temporarily unable to reach my reasoning providers. I can still answer policy "
     "questions from the local policy index; please try again shortly."
 )
-
-
-def _safe_error_excerpt(response: httpx.Response, *, limit: int = 200) -> str:
-    """Return a short, secret-free excerpt of an error response for diagnostics."""
-    try:
-        payload = response.json()
-    except ValueError:
-        text = response.text
-    else:
-        text = ""
-        if isinstance(payload, dict):
-            err = payload.get("error")
-            if isinstance(err, dict):
-                text = str(err.get("message") or err.get("status") or "")
-            elif err is not None:
-                text = str(err)
-            if not text:
-                text = str(payload.get("message") or "")
-        if not text:
-            text = response.text
-    compact = " ".join(str(text).split())
-    return compact[:limit]
 
 
 class ProviderError(Exception):
@@ -228,6 +208,8 @@ class LLMProviderChain:
         tier: str = "cheap",
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        prompt_version: str = "assistant_v1",
+        request_id: str | None = None,
     ) -> CompletionResult:
         """Return the first successful completion, or a safe degraded result."""
         if not messages:
@@ -251,7 +233,14 @@ class LLMProviderChain:
             model = selected_models.get(provider) or self._default_model(provider, tier)
             try:
                 result = await self._with_retry(
-                    provider, model, messages, tools=tools, tool_choice=tool_choice
+                    provider,
+                    model,
+                    messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    prompt_version=prompt_version,
+                    request_id=request_id,
+                    fallback_used=bool(fallback_used),
                 )
             except ProviderError:
                 breaker.record_failure(self.now_fn())
@@ -309,6 +298,9 @@ class LLMProviderChain:
         *,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        prompt_version: str,
+        request_id: str | None,
+        fallback_used: bool,
     ) -> CompletionResult:
         def wait(retry_state: Any) -> float:
             exc = retry_state.outcome.exception() if retry_state.outcome is not None else None
@@ -329,7 +321,14 @@ class LLMProviderChain:
         async for attempt in retrying:
             with attempt:
                 return await self._request_once(
-                    provider, model, messages, tools=tools, tool_choice=tool_choice
+                    provider,
+                    model,
+                    messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    prompt_version=prompt_version,
+                    request_id=request_id,
+                    fallback_used=fallback_used,
                 )
         raise PermanentProviderError(provider, "retry loop exhausted")
 
@@ -341,6 +340,87 @@ class LLMProviderChain:
         *,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        prompt_version: str,
+        request_id: str | None,
+        fallback_used: bool,
+    ) -> CompletionResult:
+        started = time.perf_counter()
+        set_log_metadata(
+            prompt_version=prompt_version,
+            model_used=model,
+            fallback_used=fallback_used,
+            latency_ms=0.0,
+        )
+        metadata = {
+            "deskguard.request_id": request_id or "",
+            "deskguard.prompt_version": prompt_version,
+            "deskguard.model_used": model,
+            "deskguard.fallback_used": fallback_used,
+        }
+        with start_span("llm.request", attributes=metadata) as span:
+            try:
+                result = await self._request_once_impl(
+                    provider,
+                    model,
+                    messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    prompt_version=prompt_version,
+                    fallback_used=fallback_used,
+                )
+            except ProviderError:
+                latency_ms = round((time.perf_counter() - started) * 1000, 3)
+                span.set_attribute("deskguard.latency_ms", latency_ms)
+                set_log_metadata(
+                    prompt_version=prompt_version,
+                    model_used=model,
+                    fallback_used=fallback_used,
+                    latency_ms=latency_ms,
+                )
+                _LOGGER.warning(
+                    "llm_request_failed",
+                    extra={
+                        "event": "llm_request_failed",
+                        "provider": provider,
+                        "model_used": model,
+                        "prompt_version": prompt_version,
+                        "fallback_used": fallback_used,
+                        "latency_ms": latency_ms,
+                    },
+                )
+                raise
+
+            latency_ms = round((time.perf_counter() - started) * 1000, 3)
+            span.set_attribute("deskguard.latency_ms", latency_ms)
+            set_log_metadata(
+                prompt_version=prompt_version,
+                model_used=model,
+                fallback_used=fallback_used,
+                latency_ms=latency_ms,
+            )
+            _LOGGER.info(
+                "llm_request_complete",
+                extra={
+                    "event": "llm_request_complete",
+                    "provider": provider,
+                    "model_used": model,
+                    "prompt_version": prompt_version,
+                    "fallback_used": fallback_used,
+                    "latency_ms": latency_ms,
+                },
+            )
+            return result
+
+    async def _request_once_impl(
+        self,
+        provider: str,
+        model: str,
+        messages: list[ChatMessage],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        prompt_version: str,
+        fallback_used: bool,
     ) -> CompletionResult:
         request = self._build_request(
             provider, model, messages, tools=tools, tool_choice=tool_choice
@@ -367,8 +447,10 @@ class LLMProviderChain:
                 extra={
                     "provider": provider,
                     "model": model,
+                    "model_used": model,
+                    "prompt_version": prompt_version,
+                    "fallback_used": fallback_used,
                     "status_code": status,
-                    "error_excerpt": _safe_error_excerpt(response),
                 },
             )
             raise TransientProviderError(provider, status=status, retry_after=retry_after)
@@ -378,8 +460,10 @@ class LLMProviderChain:
                 extra={
                     "provider": provider,
                     "model": model,
+                    "model_used": model,
+                    "prompt_version": prompt_version,
+                    "fallback_used": fallback_used,
                     "status_code": status,
-                    "error_excerpt": _safe_error_excerpt(response),
                 },
             )
             raise PermanentProviderError(provider, "request rejected")

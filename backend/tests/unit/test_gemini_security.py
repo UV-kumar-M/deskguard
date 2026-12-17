@@ -67,7 +67,7 @@ def test_gemini_provider_uses_header_not_query_key(caplog: Any) -> None:
     assert GEMINI_KEY not in caplog.text
 
 
-def test_gemini_provider_error_log_has_no_key(caplog: Any) -> None:
+def test_gemini_provider_error_log_has_no_key_or_response_excerpt(caplog: Any) -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(404, json={"error": {"message": "model not found"}})
 
@@ -90,7 +90,8 @@ def test_gemini_provider_error_log_has_no_key(caplog: Any) -> None:
     assert record.provider == PROVIDER_GEMINI
     assert record.model == "gemini-test-model"
     assert record.status_code == 404
-    assert "model not found" in str(record.error_excerpt)
+    assert not hasattr(record, "error_excerpt")
+    assert "model not found" not in caplog.text
     assert GEMINI_KEY not in caplog.text
 
 

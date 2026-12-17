@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Offline backend checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen
+      - name: Ruff
+        run: uv run python -m ruff check .
+      - name: Bandit
+        run: uv run python -m bandit -r app
+      - name: pip-audit (informational until upstream fixes)
+        continue-on-error: true
+        run: uv run python -m pip_audit --skip-editable
+      - name: Pytest with branch coverage
+        run: uv run python -m pytest -q --cov=app --cov-branch --cov-fail-under=80
+      - name: Offline evaluations
+        run: uv run python -m evals.run_evals
+
+  frontend:
+    name: Frontend lint and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  docker:
+    name: Docker build smoke check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build API image
+        run: docker build --file backend/Dockerfile --tag deskguard-api:ci backend
+      - name: Build web image
+        run: docker build --file frontend/Dockerfile --tag deskguard-web:ci frontend

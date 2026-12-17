@@ -1,12 +1,9 @@
-﻿"""OpenTelemetry trace/span helpers.
-
-Phase 1/2 foundation: safe no-op behavior when OTLP endpoint is unset.
-Jaeger/OTLP exporter configuration is added in Phase 5.
-"""
+﻿"""OpenTelemetry trace/span helpers with optional OTLP export."""
 
 from __future__ import annotations
 
 import secrets
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -15,14 +12,76 @@ from uuid import uuid4
 from opentelemetry import trace
 from opentelemetry.trace import Span, Tracer
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 
 _tracer_name = "deskguard"
+_provider_lock = threading.Lock()
+_provider: Any | None = None
+
+
+def _http_traces_endpoint(endpoint: str) -> str:
+    """Resolve the OTLP/HTTP base URL to the standard traces endpoint."""
+    normalized = endpoint.rstrip("/")
+    return normalized if normalized.endswith("/v1/traces") else f"{normalized}/v1/traces"
 
 
 def is_otel_enabled() -> bool:
-    """Return True only when an OTLP endpoint is configured (Phase 5 exporter)."""
-    return bool(get_settings().otel_exporter_otlp_endpoint.strip())
+    """Return whether OTLP export is configured and safe to enable."""
+    settings = get_settings()
+    return bool(
+        settings.otel_exporter_otlp_endpoint.strip()
+        and not settings.offline_mode
+        and settings.app_env != "test"
+    )
+
+
+def configure_otel(settings: Settings | None = None) -> bool:
+    """Install an OTLP batch exporter, retaining the SDK's no-op default offline."""
+    global _provider
+
+    settings = settings or get_settings()
+    endpoint = settings.otel_exporter_otlp_endpoint.strip()
+    if not endpoint or settings.offline_mode or settings.app_env == "test":
+        return False
+
+    with _provider_lock:
+        if _provider is not None:
+            return True
+
+        normalized_endpoint = endpoint.rstrip("/")
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+        if normalized_endpoint.endswith(":4318") or normalized_endpoint.endswith("/v1/traces"):
+            from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+                OTLPSpanExporter,
+            )
+
+            exporter = OTLPSpanExporter(endpoint=_http_traces_endpoint(normalized_endpoint))
+        else:
+            from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
+                OTLPSpanExporter,
+            )
+
+            exporter = OTLPSpanExporter(
+                endpoint=normalized_endpoint,
+                insecure=normalized_endpoint.lower().startswith("http://"),
+            )
+
+        provider = TracerProvider(
+            resource=Resource.create({"service.name": "deskguard-api"})
+        )
+        provider.add_span_processor(BatchSpanProcessor(exporter))
+        trace.set_tracer_provider(provider)
+        _provider = provider
+        return True
+
+
+def shutdown_otel() -> None:
+    """Flush and close the optional exporter during application shutdown."""
+    if _provider is not None:
+        _provider.shutdown()
 
 
 def get_tracer() -> Tracer:
@@ -59,7 +118,7 @@ def new_request_id() -> str:
 
 @contextmanager
 def start_span(name: str, *, attributes: dict[str, Any] | None = None) -> Iterator[Span]:
-    """Start a span (no-op unless a real provider/exporter is configured later)."""
+    """Start a span (no-op unless an OTLP exporter was configured)."""
     tracer = get_tracer()
     with tracer.start_as_current_span(name) as span:
         if attributes:

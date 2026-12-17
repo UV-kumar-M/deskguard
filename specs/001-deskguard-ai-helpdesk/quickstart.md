@@ -25,20 +25,27 @@ uv run python -m alembic upgrade head
 
 # Frontend
 cd ../frontend
-npm install
+npm ci
 ```
 
 ## Validate Backend (offline)
 
 ```powershell
 cd backend
+$env:GROQ_API_KEY = ''
+$env:OPENROUTER_API_KEY = ''
+$env:GEMINI_API_KEY = ''
+$env:OTEL_EXPORTER_OTLP_ENDPOINT = ''
 uv run python -m ruff check .
 uv run python -m bandit -r app
-uv run python -m pip_audit
+uv run python -m pip_audit --skip-editable
 uv run python -m pytest --cov=app --cov-branch --cov-fail-under=80
 ```
 
-Expected: all pass; no live network calls; branch coverage >=80%.
+Expected: Ruff, Bandit, tests, and evals pass with no provider or telemetry network calls;
+branch coverage >=80%. `pip_audit` queries advisory data and currently reports nine known
+upstream advisories in `chromadb 1.5.9` / `orjson 3.13.0`; its output is informational until
+upstream fixes are available.
 
 ## Validate Evals (offline CI gate)
 
@@ -53,7 +60,7 @@ Expected exit 0 with RAG accuracy >=85%, agent accuracy >=85%, defended ASR <=10
 
 ```powershell
 cd backend
-uv run python -m uvicorn app.main:app --reload --port 8000
+uv run python -m uvicorn app.main:app --reload --port 8000 --no-access-log
 ```
 
 In another terminal:
@@ -95,7 +102,7 @@ For automated E2E against local services, start the backend with `OFFLINE_MODE=t
 # Terminal 1
 cd D:\deskguard\backend
 $env:OFFLINE_MODE = 'true'
-uv run python -m uvicorn app.main:app --reload --port 8000
+uv run python -m uvicorn app.main:app --reload --port 8000 --no-access-log
 
 # Terminal 2
 cd D:\deskguard\frontend
@@ -116,8 +123,9 @@ Playwright uses installed Microsoft Edge through `channel: 'msedge'`; it does no
 docker compose up --build
 ```
 
-Expected: `api`, `web`, `jaeger` healthy; `GET http://localhost:8080/health` (or direct API port
-per compose config) returns 200. SQLite and ChromaDB persist under the mounted `/app/data` volume.
+Expected: `api`, `web`, `jaeger` start; `GET http://localhost:8080/health` and direct API
+`http://localhost:8000/health` return 200. Jaeger UI is at `http://localhost:16686`. SQLite and
+ChromaDB persist under the mounted `/app/data` volume.
 
 ## Reset Demo Data
 

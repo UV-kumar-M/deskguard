@@ -20,6 +20,7 @@ from app.core.rate_limit import enforce_user_rate_limit
 from app.core.rbac import get_current_user
 from app.db.models import User
 from app.db.session import get_db
+from app.observability.logging import set_log_metadata
 from app.observability.otel import start_span
 from app.schemas.chat import ChatApproveRequest, ChatApproveResponse, ChatRequest, ChatResponse
 from app.schemas.tickets import TicketDetail
@@ -122,7 +123,15 @@ async def chat_endpoint(
 
     async def run_turn(on_step: Callable[[object], Awaitable[None]] | None = None) -> ChatResponse:
         try:
-            with start_span("assistant.generate") as span:
+            with start_span(
+                "assistant.generate",
+                attributes={
+                    "deskguard.request_id": getattr(request.state, "request_id", ""),
+                    "deskguard.prompt_version": settings.prompt_version,
+                    "deskguard.model_used": "",
+                    "deskguard.fallback_used": False,
+                },
+            ) as span:
                 result = await run_agent(
                     payload.message,
                     current_user=current_user,
@@ -139,6 +148,10 @@ async def chat_endpoint(
                 span.set_attribute("assistant.model_used", result.model_used)
                 span.set_attribute("assistant.fallback_used", ",".join(result.fallback_used))
                 span.set_attribute("assistant.latency_ms", result.latency_ms)
+                span.set_attribute("deskguard.prompt_version", result.prompt_version)
+                span.set_attribute("deskguard.model_used", result.model_used)
+                span.set_attribute("deskguard.fallback_used", bool(result.fallback_used))
+                span.set_attribute("deskguard.latency_ms", result.latency_ms)
         except Exception:
             # Fail closed with a safe response; never echo payload or provider secrets.
             _LOGGER.error("chat_agent_failed", extra={"event": "chat_agent_failed"})
@@ -149,6 +162,14 @@ async def chat_endpoint(
                 prompt_version=settings.prompt_version,
             )
         response = _to_response(result)
+        metadata = {
+            "prompt_version": response.prompt_version,
+            "model_used": response.model_used,
+            "fallback_used": bool(response.fallback_used),
+            "latency_ms": response.latency_ms,
+        }
+        request.state.log_metadata = metadata
+        set_log_metadata(**metadata)
         _LOGGER.info(
             "assistant_response",
             extra={
@@ -157,8 +178,9 @@ async def chat_endpoint(
                 "prompt_version": response.prompt_version,
                 "provider_used": response.provider_used,
                 "model_used": response.model_used,
-                "fallback_used": ",".join(response.fallback_used),
+                "fallback_used": bool(response.fallback_used),
                 "latency_ms": response.latency_ms,
+                "request_id": getattr(request.state, "request_id", ""),
             },
         )
         return response

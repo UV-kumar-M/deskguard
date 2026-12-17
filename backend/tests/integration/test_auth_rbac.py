@@ -286,10 +286,10 @@ def test_request_trace_and_span_ids_are_attached(auth_client) -> None:
     client, _SessionLocal, _settings = auth_client
     response = client.get(
         "/api/auth/me",
-        headers={"X-Request-ID": "client-request-id"},
+        headers={"X-Request-ID": "1" * 32},
     )
 
     assert response.status_code == 401
-    assert response.headers["X-Request-ID"] == "client-request-id"
+    assert response.headers["X-Request-ID"] == "1" * 32
     assert len(response.headers["X-Trace-ID"]) == 32
     assert len(response.headers["X-Span-ID"]) == 16

@@ -53,14 +53,14 @@ class Settings(BaseSettings):
     gemini_embedding_model: str = Field(default="gemini-embedding-001")
 
     # Estimated provider prices (USD per 1M tokens); tunable via .env, never logged.
-    groq_fast_prompt_usd_per_1m: float = Field(default=0.05, ge=0)
-    groq_fast_completion_usd_per_1m: float = Field(default=0.08, ge=0)
-    groq_strong_prompt_usd_per_1m: float = Field(default=0.59, ge=0)
-    groq_strong_completion_usd_per_1m: float = Field(default=0.79, ge=0)
+    groq_fast_prompt_usd_per_1m: float = Field(default=0.17, ge=0)
+    groq_fast_completion_usd_per_1m: float = Field(default=0.36, ge=0)
+    groq_strong_prompt_usd_per_1m: float = Field(default=0.33, ge=0)
+    groq_strong_completion_usd_per_1m: float = Field(default=0.71, ge=0)
     openrouter_prompt_usd_per_1m: float = Field(default=0.0, ge=0)
     openrouter_completion_usd_per_1m: float = Field(default=0.0, ge=0)
-    gemini_prompt_usd_per_1m: float = Field(default=0.0, ge=0)
-    gemini_completion_usd_per_1m: float = Field(default=0.075, ge=0)
+    gemini_prompt_usd_per_1m: float = Field(default=0.30, ge=0)
+    gemini_completion_usd_per_1m: float = Field(default=2.50, ge=0)
 
     # Reliability & Limits
     llm_timeout_seconds: float = Field(default=20.0, gt=0)
