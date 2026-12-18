@@ -1,9 +1,10 @@
-﻿"""Approval service: single-use confirmation gate for ticket creation."""
+"""Approval service: single-use confirmation gate for ticket creation."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -77,6 +78,38 @@ def _audit(
 class PendingApprovalResult:
     approval: AssistantApproval
     raw_token: str
+
+
+def _parse_policy_citation(citation: str | None) -> tuple[str | None, str | None]:
+    """Extract (policy_doc, policy_section) from a formatted citation string."""
+    raw = (citation or "").strip()
+    if not raw:
+        return None, None
+    section_match = re.search(r"Section\s+(\d+\.\d+)", raw, re.IGNORECASE)
+    policy_section = section_match.group(1)[:20] if section_match else None
+    doc_part = raw.split(",", 1)[0].strip()
+    if section_match and doc_part.lower().startswith("section "):
+        doc_part = ""
+    policy_doc = doc_part[:255] if doc_part else None
+    return policy_doc, policy_section
+
+
+def _build_ai_summary(
+    payload: dict[str, Any], policy_doc: str | None, policy_section: str | None
+) -> str:
+    """Build a concise deterministic summary for IT reviewers."""
+    category = str(payload.get("category", "general")).strip() or "general"
+    title = str(payload.get("title", "")).strip()
+    summary = (
+        f"Assistant-proposed {category} request: {title}"
+        if title
+        else f"Assistant-proposed {category} request."
+    )
+    if policy_doc and policy_section:
+        summary += f" (Policy: {policy_doc}, Section {policy_section})"
+    elif policy_section:
+        summary += f" (Policy: Section {policy_section})"
+    return summary[:500]
 
 
 def _next_ticket_code(db: Session) -> str:
@@ -250,6 +283,10 @@ def confirm_approval(
 
     # Approve: atomic pending->used + ticket create in ONE transaction.
     payload = json.loads(approval.proposed_payload_json)
+    policy_doc, policy_section = _parse_policy_citation(
+        str(payload.get("policy_citation") or "")
+    )
+    ai_summary = _build_ai_summary(payload, policy_doc, policy_section)
     ticket = Ticket(
         ticket_code=_next_ticket_code(db),
         requester_id=current_user.id,
@@ -258,6 +295,9 @@ def confirm_approval(
         category=str(payload.get("category", "general")),
         priority=str(payload.get("priority", "medium")),
         status=TicketStatus.PENDING_APPROVAL.value,
+        ai_summary=ai_summary,
+        policy_doc=policy_doc,
+        policy_section=policy_section,
     )
     db.add(ticket)
     db.flush()

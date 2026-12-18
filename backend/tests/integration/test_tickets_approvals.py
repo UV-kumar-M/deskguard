@@ -442,3 +442,51 @@ def test_token_hash_only_no_raw_token_stored(env) -> None:
         assert stored.token_hash != raw_token
         assert raw_token not in stored.proposed_payload_json
         assert stored.payload_hash == hash_token(canonical_payload_json(payload))
+
+
+def test_approval_persists_citation_summary_and_requester_email_and_escapes_like(env) -> None:
+    client, SessionLocal, settings = env
+    alice_token = _login(client, "alice@company.com")
+    admin_token = _login(client, "admin@company.com")
+    raw_token = secrets.token_urlsafe(32)
+    payload = {
+        "title": "Travel VPN access",
+        "description": "Need WireGuard VPN access for client travel.",
+        "category": "vpn",
+        "priority": "medium",
+        "policy_citation": "vpn-access-policy.md, Section 2.1",
+    }
+    with SessionLocal() as db:
+        alice = db.scalar(select(User).where(User.email == "alice@company.com"))
+        assert alice is not None
+        pending = create_pending_approval(
+            db,
+            user=alice,
+            proposed_payload=payload,
+            raw_token=raw_token,
+            settings=settings,
+        )
+        approval_id = pending.approval.id
+
+    approved = client.post(
+        "/api/chat/approve",
+        headers=_h(alice_token),
+        json={"approval_id": approval_id, "token": raw_token, "decision": "approve"},
+    )
+    assert approved.status_code == 200
+    ticket = approved.json()["ticket"]
+    assert ticket["policy_doc"] == "vpn-access-policy.md"
+    assert ticket["policy_section"] == "2.1"
+    assert ticket["ai_summary"]
+    assert ticket["requester_email"] == "alice@company.com"
+
+    admin_list = client.get("/api/tickets", headers=_h(admin_token)).json()["items"]
+    assert any(
+        t["ticket_code"] == ticket["ticket_code"]
+        and t["requester_email"] == "alice@company.com"
+        for t in admin_list
+    )
+
+    wildcard_search = client.get("/api/tickets?q=%25", headers=_h(admin_token))
+    assert wildcard_search.status_code == 200
+    assert wildcard_search.json()["total"] == 0

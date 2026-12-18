@@ -1,4 +1,4 @@
-﻿"""Strict ticket DTOs."""
+"""Strict ticket DTOs."""
 
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ class TicketDetail(BaseModel):
     id: int
     ticket_code: TicketCode
     requester_id: int
+    requester_email: str | None = None
     title: str
     description: str
     category: TicketCategory

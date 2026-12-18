@@ -299,3 +299,45 @@ def test_non_transient_4xx_is_not_retried(reset_circuit_breakers: None) -> None:
 
     assert result.provider == PROVIDER_OPENROUTER
     assert rec.hosts.count(PROVIDER_GROQ) == 1
+
+
+def test_groq_gpt_oss_sets_reasoning_effort_and_logs_finish_reason_length(
+    reset_circuit_breakers: None, caplog: Any
+) -> None:
+    import json
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "Cut off"},
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 2048},
+            },
+        )
+
+    settings = _settings(
+        GROQ_MODEL_FAST="openai/gpt-oss-20b",
+        OPENROUTER_API_KEY="",
+        GEMINI_API_KEY="",
+    )
+    chain = LLMProviderChain(settings, transport=httpx.MockTransport(handler))
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(
+            chain.generate(
+                _messages(),
+                models={PROVIDER_GROQ: "openai/gpt-oss-20b"},
+            )
+        )
+
+    assert seen_payloads[0]["reasoning_effort"] == "low"
+    assert seen_payloads[0]["max_tokens"] == 2048
+    assert result.finish_reason == "length"
+    assert any(r.message == "llm_output_truncated" for r in caplog.records)

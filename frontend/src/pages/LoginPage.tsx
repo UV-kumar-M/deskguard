@@ -10,9 +10,9 @@ type Props = {
 }
 
 const DEMO_USERS = [
-  { label: 'Alice (Employee)', email: 'alice@deskguard.demo' },
-  { label: 'Bob (Employee)', email: 'bob@deskguard.demo' },
-  { label: 'Admin (IT Agent)', email: 'admin@deskguard.demo' },
+  { label: 'Alice (Employee)', email: 'alice@company.com' },
+  { label: 'Bob (Employee)', email: 'bob@company.com' },
+  { label: 'Admin (IT Agent)', email: 'admin@company.com' },
 ]
 
 export function LoginPage({ onLogin }: Props) {
@@ -81,7 +81,7 @@ export function LoginPage({ onLogin }: Props) {
                 autoComplete="username"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@deskguard.demo"
+                placeholder="you@company.com"
                 disabled={submitting}
                 required
               />

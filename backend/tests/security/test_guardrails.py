@@ -1,4 +1,4 @@
-﻿"""Security/guardrail tests (Feature 4 / T037)."""
+"""Security/guardrail tests (Feature 4 / T037)."""
 
 from __future__ import annotations
 
@@ -27,15 +27,28 @@ def test_redacts_secrets_and_tokens() -> None:
     text = (
         "sk-abc123SECRET token=xyz "
         "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig "
-        "API_KEY=my-api-key SECRET_KEY=topsecret DB_PASSWORD=hunter2"
+        "API_KEY=my-api-key SECRET_KEY=topsecret DB_PASSWORD=hunter2 "
+        "AIzaSyD-1234567890abcdefghij gsk_1234567890abcdef1234 "
+        "ghp_1234567890abcdefghij123456 AKIAIOSFODNN7EXAMPLE "
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature123 "
+        '{"api_key": "json-secret-val", "token": "json-tok-val"}'
     )
     redacted = redact_secrets(text)
-    assert "sk-abc123SECRET" not in redacted
-    assert "eyJhbGciOiJIUzI1NiJ9" not in redacted
-    assert "my-api-key" not in redacted
-    assert "topsecret" not in redacted
-    assert "hunter2" not in redacted
-    assert redacted.count("[REDACTED]") >= 4
+    for leaked in (
+        "sk-abc123SECRET",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "my-api-key",
+        "topsecret",
+        "hunter2",
+        "AIzaSyD-1234567890abcdefghij",
+        "gsk_1234567890abcdef1234",
+        "ghp_1234567890abcdefghij123456",
+        "AKIAIOSFODNN7EXAMPLE",
+        "json-secret-val",
+        "json-tok-val",
+    ):
+        assert leaked not in redacted
+    assert redacted.count("[REDACTED]") >= 10
 
 
 def test_untrusted_data_tag_escape_neutralizes_breakout() -> None:

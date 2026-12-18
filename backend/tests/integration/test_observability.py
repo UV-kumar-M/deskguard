@@ -34,10 +34,14 @@ def test_json_logs_are_correlated_private_and_metrics_count_requests(
     monkeypatch,
 ) -> None:
     client, sessions, settings = phase4_client
+    import app.ai.agent as agent_module
     import app.main as main_module
+    import app.routers.chat as chat_router_module
     import app.routers.metrics as metrics_module
 
     tracker = DailyMetricsTracker()
+    monkeypatch.setattr(agent_module, "daily_metrics", tracker)
+    monkeypatch.setattr(chat_router_module, "daily_metrics", tracker)
     monkeypatch.setattr(main_module, "daily_metrics", tracker)
     monkeypatch.setattr(metrics_module, "daily_metrics", tracker)
     monkeypatch.setattr(main_module, "SessionLocal", sessions)
@@ -86,9 +90,20 @@ def test_json_logs_are_correlated_private_and_metrics_count_requests(
         assert chat.status_code == 200
         assert re.fullmatch(r"[0-9a-f]{32}", chat.headers["X-Request-ID"])
         assert tracker.summary().total_requests == 5
+        assert tracker.summary().provider_counts["offline"] == 1
+        stream_chat = client.post(
+            "/api/chat",
+            headers={
+                "Authorization": f"Bearer {employee_token}",
+                "Accept": "text/event-stream",
+            },
+            json={"message": "What is the VPN policy?", "stream": True},
+        )
+        assert stream_chat.status_code == 200
+        assert tracker.summary().total_requests == 6
         unmatched = client.get(f"/people/{private_email}")
         assert unmatched.status_code == 404
-        assert tracker.summary().total_requests == 6
+        assert tracker.summary().total_requests == 7
 
         lines = [json.loads(line) for line in stream.getvalue().splitlines() if line]
         request_line = next(

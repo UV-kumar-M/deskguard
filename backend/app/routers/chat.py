@@ -1,4 +1,4 @@
-﻿"""Chat routes: SSE/JSON assistant responses plus approval confirmation."""
+"""Chat routes: SSE/JSON assistant responses plus approval confirmation."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from app.core.rbac import get_current_user
 from app.db.models import User
 from app.db.session import get_db
 from app.observability.logging import set_log_metadata
+from app.observability.metrics import daily_metrics
 from app.observability.otel import start_span
 from app.schemas.chat import ChatApproveRequest, ChatApproveResponse, ChatRequest, ChatResponse
 from app.schemas.tickets import TicketDetail
@@ -155,12 +156,14 @@ async def chat_endpoint(
         except Exception:
             # Fail closed with a safe response; never echo payload or provider secrets.
             _LOGGER.error("chat_agent_failed", extra={"event": "chat_agent_failed"})
+            daily_metrics.record_request(latency_ms=0.0, is_error=True, provider="offline")
             result = AgentResult(
                 answer=SAFE_FALLBACK_TEXT,
                 status="degraded",
                 degraded=True,
                 prompt_version=settings.prompt_version,
             )
+        request.state.metrics_recorded = True
         response = _to_response(result)
         metadata = {
             "prompt_version": response.prompt_version,
@@ -189,6 +192,9 @@ async def chat_endpoint(
         "accept", ""
     ).lower()
     if wants_stream:
+        # `run_agent` (or fallback handler) records metrics when the stream runs;
+        # prevent middleware from double-counting when StreamingResponse returns early.
+        request.state.metrics_recorded = True
         return StreamingResponse(
             _sse_events(run_turn),
             media_type="text/event-stream",

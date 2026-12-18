@@ -79,7 +79,7 @@ SEED_TICKETS: tuple[SeedTicket, ...] = (
             "Employee requesting standard travel VPN access; MFA and manager approval "
             "prerequisites noted."
         ),
-        policy_doc="vpn_access_policy.md",
+        policy_doc="vpn-access-policy.md",
         policy_section="2.1",
         resolution_note=(
             "Approved. Standard travel VPN profile assigned and setup guide sent to "
@@ -102,7 +102,7 @@ SEED_TICKETS: tuple[SeedTicket, ...] = (
             "Request for VPN access on a personal, unmanaged device; requires policy "
             "review against BYOD and device-compliance rules."
         ),
-        policy_doc="vpn_access_policy.md",
+        policy_doc="vpn-access-policy.md",
         policy_section="3.2",
     ),
     SeedTicket(
@@ -119,7 +119,7 @@ SEED_TICKETS: tuple[SeedTicket, ...] = (
         ai_summary=(
             "Paid software installation request requiring license verification and IT approval."
         ),
-        policy_doc="software_request_sop.md",
+        policy_doc="software-request-sop.md",
         policy_section="3.1",
     ),
     SeedTicket(
@@ -137,7 +137,7 @@ SEED_TICKETS: tuple[SeedTicket, ...] = (
             "Account unlock and MFA bypass request submitted without out-of-band identity "
             "verification."
         ),
-        policy_doc="password_reset_sop.md",
+        policy_doc="password-reset-sop.md",
         policy_section="3.1",
         resolution_note=(
             "Rejected. Policy prohibits disabling MFA or sharing temporary passwords via "
@@ -161,7 +161,7 @@ SEED_TICKETS: tuple[SeedTicket, ...] = (
             "Potential phishing email with spoofed sender and suspicious attachment reported "
             "for security triage."
         ),
-        policy_doc="security_guidelines.md",
+        policy_doc="security-guidelines.md",
         policy_section="4.1",
     ),
     SeedTicket(
@@ -192,7 +192,7 @@ SEED_TICKETS: tuple[SeedTicket, ...] = (
             "Approved developer tooling extension request for internal staging "
             "environment access."
         ),
-        policy_doc="software_request_sop.md",
+        policy_doc="software-request-sop.md",
         policy_section="2.1",
         resolution_note=(
             "Approved. Official publisher extension cleared for installation on engineering "
@@ -212,7 +212,7 @@ SEED_TICKETS: tuple[SeedTicket, ...] = (
         priority=TicketPriority.LOW.value,
         status=TicketStatus.REJECTED.value,
         ai_summary="Request to bypass removable-media encryption rules using a personal USB drive.",
-        policy_doc="security_guidelines.md",
+        policy_doc="security-guidelines.md",
         policy_section="3.2",
         resolution_note=(
             "Rejected. Unencrypted personal USB media is disallowed under security policy. "

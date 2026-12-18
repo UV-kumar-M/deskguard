@@ -124,6 +124,10 @@ class Ticket(Base):
         back_populates="decided_tickets", foreign_keys=[decided_by_id]
     )
 
+    @property
+    def requester_email(self) -> str | None:
+        return self.requester.email if self.requester is not None else None
+
 
 class AssistantApproval(Base):
     __tablename__ = "assistant_approvals"

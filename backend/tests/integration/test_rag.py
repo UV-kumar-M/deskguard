@@ -1,4 +1,4 @@
-﻿"""Offline tests for policy RAG ingestion and retrieval (Feature 4 / T034)."""
+"""Offline tests for policy RAG ingestion and retrieval (Feature 4 / T034)."""
 
 from __future__ import annotations
 
@@ -200,3 +200,65 @@ def test_offline_fallback_is_deterministic_without_network(
     second = retrieve_policy_chunks("vpn troubleshooting", settings)
     assert first == second
     assert first[0]["section"] == "5.1"
+
+
+def test_chroma_cosine_similarity_rejects_orthogonal_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    docs_dir = tmp_path / "policy_docs"
+    docs_dir.mkdir()
+    _write_policy(
+        docs_dir / "vpn-access-policy.md",
+        "VPN Policy",
+        "## Section 1.1 Purpose\n\nDefines VPN scope.\n",
+    )
+
+    class FakeCollection:
+        def count(self) -> int:
+            return 4
+
+        def query(self, **_kwargs):  # type: ignore[no-untyped-def]
+            return {
+                "metadatas": [
+                    [
+                        {"doc": "vpn-access-policy.md", "section": "2.1", "snippet": "exact"},
+                        {"doc": "vpn-access-policy.md", "section": "2.2", "snippet": "close"},
+                        {
+                            "doc": "security-guidelines.md",
+                            "section": "1.1",
+                            "snippet": "orthogonal",
+                        },
+                        {"doc": "password-reset-sop.md", "section": "1.2", "snippet": "opposite"},
+                    ]
+                ],
+                "distances": [[0.0, 0.25, 1.0, 1.5]],
+                "documents": [["exact", "close", "orthogonal", "opposite"]],
+            }
+
+    class FakeClient:
+        def __init__(self, path: str) -> None:
+            self.path = path
+
+        def get_or_create_collection(self, **_kwargs):  # type: ignore[no-untyped-def]
+            return FakeCollection()
+
+    fake_chroma = types.ModuleType("chromadb")
+    fake_chroma.PersistentClient = FakeClient  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "chromadb", fake_chroma)
+    monkeypatch.setattr("app.ai.rag.retriever._embed_query", lambda _q, _s: [0.1, 0.2])
+
+    settings = Settings(
+        _env_file=None,
+        APP_ENV="development",
+        OFFLINE_MODE=False,
+        GEMINI_API_KEY="unit-test-key",
+        POLICY_DOCS_DIR=str(docs_dir),
+        CHROMA_DIR=str(tmp_path / "chroma"),
+    )
+    hits = retrieve_policy_chunks("How do I install VPN?", settings)
+    assert [h["section"] for h in hits] == ["2.1", "2.2"]
+    assert hits[0]["score"] == 1.0
+    assert hits[1]["score"] == 0.75
