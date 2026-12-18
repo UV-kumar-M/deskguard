@@ -1,4 +1,4 @@
-﻿"""Ticket service: scoped queries and admin decisions."""
+"""Ticket service: scoped queries and admin decisions."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy import Select, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.db.models import AuditLog, AuditOutcome, Ticket, TicketStatus, User, UserRole
 from app.schemas.tickets import TicketCreateRequest, TicketDecisionRequest
@@ -73,7 +73,7 @@ def _audit(
 
 
 def _scoped_query(current_user: User) -> Select[tuple[Ticket]]:
-    stmt = select(Ticket)
+    stmt = select(Ticket).options(joinedload(Ticket.requester))
     if current_user.role == UserRole.EMPLOYEE.value:
         stmt = stmt.where(Ticket.requester_id == current_user.id)
     return stmt
@@ -106,14 +106,15 @@ def list_tickets(
         stmt = stmt.where(Ticket.status == status)
 
     if q:
-        like = f"%{q.lower()}%"
+        escaped = q.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
         requester_email = select(User.email).where(User.id == Ticket.requester_id).scalar_subquery()
         stmt = stmt.where(
             or_(
-                func.lower(Ticket.ticket_code).like(like),
-                func.lower(Ticket.title).like(like),
-                func.lower(Ticket.category).like(like),
-                func.lower(requester_email).like(like),
+                func.lower(Ticket.ticket_code).like(like, escape="\\"),
+                func.lower(Ticket.title).like(like, escape="\\"),
+                func.lower(Ticket.category).like(like, escape="\\"),
+                func.lower(requester_email).like(like, escape="\\"),
             )
         )
 
@@ -190,7 +191,11 @@ def decide_ticket(
     span_id: str | None = None,
 ) -> Ticket:
     ticket_code = validate_ticket_code(ticket_code)
-    ticket = db.scalar(select(Ticket).where(Ticket.ticket_code == ticket_code))
+    ticket = db.scalar(
+        select(Ticket)
+        .options(joinedload(Ticket.requester))
+        .where(Ticket.ticket_code == ticket_code)
+    )
     if ticket is None:
         raise _problem(404, "Ticket not found.", "not_found")
 

@@ -1,4 +1,4 @@
-﻿"""FastAPI application entrypoint."""
+"""FastAPI application entrypoint."""
 
 from __future__ import annotations
 
@@ -173,11 +173,12 @@ async def request_context_middleware(request: Request, call_next):  # type: igno
                 fallback_used=fallback_used,
                 latency_ms=duration_ms,
             )
-            daily_metrics.record_request(
-                latency_ms=duration_ms,
-                is_error=status_code >= 400,
-                provider=provider,
-            )
+            if not getattr(request.state, "metrics_recorded", False):
+                daily_metrics.record_request(
+                    latency_ms=duration_ms,
+                    is_error=status_code >= 400,
+                    provider=provider,
+                )
 
         response.headers["X-Request-ID"] = request_id
         if request.state.trace_id:

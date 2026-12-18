@@ -1,4 +1,4 @@
-﻿"""Security guardrails for DeskGuard AI flows.
+"""Security guardrails for DeskGuard AI flows.
 
 Covers PII masking, secret redaction, XML spotlighting for untrusted data,
 ticket ID validation, prompt-injection detection, and output sanitization.
@@ -19,9 +19,25 @@ _PHONE_RE = re.compile(
 # Secret/token patterns. Keep specific to avoid redacting benign policy text.
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\bgsk_[0-9A-Za-z_-]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,})\b"), "[REDACTED]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
     (
-        re.compile(r"\bBearer\s+[A-Za-z0-9._\-+/=]{8,}\b", re.IGNORECASE),
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(r"\bBearer\s+(?:\[REDACTED\]|[A-Za-z0-9._\-+/=]{8,})\b", re.IGNORECASE),
         "Bearer [REDACTED]",
+    ),
+    # JSON-style "api_key": "..." / "token": "..."
+    (
+        re.compile(
+            r'("(?:api_?key|secret_?key|access_?token|private_?key|password|token)"\s*:\s*")[^"]+(")',
+            re.IGNORECASE,
+        ),
+        lambda m: f"{m.group(1)}[REDACTED]{m.group(2)}",
     ),
     # KEY=VALUE style (API_KEY=..., SECRET_KEY=..., DB_PASSWORD=..., TOKEN=...)
     (

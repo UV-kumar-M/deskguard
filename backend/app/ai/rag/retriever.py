@@ -1,4 +1,4 @@
-﻿"""Policy retriever with offline keyword fallback and optional Chroma+Gemini path."""
+"""Policy retriever with offline keyword fallback and optional Chroma+Gemini path."""
 
 from __future__ import annotations
 
@@ -255,13 +255,13 @@ def _retrieve_with_chroma(
     for meta, dist, doc_text in zip(metadatas, distances, documents, strict=False):
         if not isinstance(meta, dict):
             continue
-        # Chroma cosine distance: 0 identical, 2 opposite. Convert to similarity [0,1].
+        # Chroma cosine distance: 0 identical, 1 orthogonal, 2 opposite.
+        # Cosine similarity is 1 - distance, clamped to [0, 1].
         try:
             distance = float(dist)
         except (TypeError, ValueError):
             distance = 1.0
-        similarity = 1.0 - (distance / 2.0)
-        similarity = min(1.0, max(0.0, similarity))
+        similarity = min(1.0, max(0.0, 1.0 - distance))
         snippet = str(meta.get("snippet") or "")
         if not snippet:
             snippet = " ".join(str(doc_text).split())[:240]

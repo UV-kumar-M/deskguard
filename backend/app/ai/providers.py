@@ -110,6 +110,7 @@ class CompletionResult:
     degraded: bool = False
     provider_errors: list[str] = field(default_factory=list)
     tool_calls: list[ProviderToolCall] = field(default_factory=list)
+    finish_reason: str | None = None
 
     @property
     def total_tokens(self) -> int:
@@ -407,8 +408,22 @@ class LLMProviderChain:
                     "prompt_version": prompt_version,
                     "fallback_used": fallback_used,
                     "latency_ms": latency_ms,
+                    "finish_reason": result.finish_reason or "unknown",
+                    "prompt_tokens": result.prompt_tokens,
+                    "completion_tokens": result.completion_tokens,
                 },
             )
+            if result.finish_reason == "length":
+                _LOGGER.warning(
+                    "llm_output_truncated",
+                    extra={
+                        "event": "llm_output_truncated",
+                        "provider": provider,
+                        "model_used": model,
+                        "prompt_tokens": result.prompt_tokens,
+                        "completion_tokens": result.completion_tokens,
+                    },
+                )
             return result
 
     async def _request_once_impl(
@@ -470,8 +485,8 @@ class LLMProviderChain:
 
         try:
             payload = response.json()
-            text, prompt_tokens, completion_tokens, tool_calls = self._parse_response(
-                provider, payload
+            text, prompt_tokens, completion_tokens, tool_calls, finish_reason = (
+                self._parse_response(provider, payload)
             )
         except (ValueError, TypeError, KeyError, IndexError) as exc:
             raise PermanentProviderError(provider, "invalid response") from exc
@@ -483,6 +498,7 @@ class LLMProviderChain:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             tool_calls=tool_calls,
+            finish_reason=finish_reason,
         )
 
     def _build_request(
@@ -535,6 +551,8 @@ class LLMProviderChain:
             headers = {
                 "Authorization": f"Bearer {self.settings.groq_api_key.get_secret_value()}"
             }
+            if self.settings.groq_reasoning_effort and "gpt-oss" in model.lower():
+                payload["reasoning_effort"] = self.settings.groq_reasoning_effort
         else:
             url = _OPENROUTER_ENDPOINT
             headers = {
@@ -545,7 +563,7 @@ class LLMProviderChain:
     @staticmethod
     def _parse_response(
         provider: str, payload: dict[str, Any]
-    ) -> tuple[str, int, int, list[ProviderToolCall]]:
+    ) -> tuple[str, int, int, list[ProviderToolCall], str | None]:
         if provider == PROVIDER_GEMINI:
             candidates = payload["candidates"]
             parts = candidates[0]["content"]["parts"]
@@ -554,15 +572,23 @@ class LLMProviderChain:
                 for part in parts
                 if isinstance(part, dict)
             ).strip()
+            finish_reason = candidates[0].get("finishReason")
             usage = payload.get("usageMetadata") or {}
             prompt_tokens = int(usage.get("promptTokenCount", 0))
             completion_tokens = int(usage.get("candidatesTokenCount", 0))
             if not text:
                 raise PermanentProviderError(provider, "empty response")
-            return text, prompt_tokens, completion_tokens, []
+            return (
+                text,
+                prompt_tokens,
+                completion_tokens,
+                [],
+                str(finish_reason) if finish_reason is not None else None,
+            )
 
         choices = payload["choices"]
         message = choices[0].get("message") or {}
+        finish_reason = choices[0].get("finish_reason")
         content = message.get("content")
         if isinstance(content, list):
             text = "".join(
@@ -604,4 +630,10 @@ class LLMProviderChain:
         completion_tokens = int(usage.get("completion_tokens", 0))
         if not text and not tool_calls:
             raise PermanentProviderError(provider, "empty response")
-        return text, prompt_tokens, completion_tokens, tool_calls
+        return (
+            text,
+            prompt_tokens,
+            completion_tokens,
+            tool_calls,
+            str(finish_reason) if finish_reason is not None else None,
+        )

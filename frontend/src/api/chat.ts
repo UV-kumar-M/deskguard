@@ -137,55 +137,31 @@ export async function sendChatMessage(
   if (token) headers.set('Authorization', `Bearer ${token}`)
   const { signal, ...payload } = request
 
-  // Try streaming first.
-  try {
-    const response = await fetch('/api/chat', {
-      method: 'POST',
-      headers: { ...Object.fromEntries(headers), Accept: 'text/event-stream' },
-      cache: 'no-store',
-      signal,
-      body: JSON.stringify({ ...payload, stream: true, non_streaming_fallback: true }),
-    })
-
-    const contentType = response.headers.get('content-type') ?? ''
-    if (!response.ok) {
-      const problem = await parseProblem(response)
-      throwForBadResponse(response, problem)
-    }
-
-    if (contentType.includes('text/event-stream')) {
-      const streamed = await readSse(response, handlers)
-      if (streamed) return streamed
-      // fall through to non-streaming fallback
-    } else if (contentType.includes('application/json')) {
-      const json = (await response.json()) as ChatResponse
-      handlers.onMetadata?.(json)
-      return json
-    }
-  } catch (err) {
-    // If it was an explicit API error (401/403/409/422/429 etc), surface it.
-    if (err instanceof ApiError) throw err
-    if (err instanceof DOMException && err.name === 'AbortError') throw err
-    // Network/SSE parsing issue: fall back to non-streaming JSON.
-  }
-
-  const fallbackHeaders = new Headers({ 'Content-Type': 'application/json' })
-  if (token) fallbackHeaders.set('Authorization', `Bearer ${token}`)
   const response = await fetch('/api/chat', {
     method: 'POST',
-    headers: fallbackHeaders,
+    headers: { ...Object.fromEntries(headers), Accept: 'text/event-stream' },
     cache: 'no-store',
     signal,
-    body: JSON.stringify({ ...payload, stream: false, non_streaming_fallback: true }),
+    body: JSON.stringify({ ...payload, stream: true, non_streaming_fallback: true }),
   })
+
   const contentType = response.headers.get('content-type') ?? ''
   if (!response.ok) {
-    const problem = contentType.includes('json') ? ((await response.json()) as ProblemDetails) : null
+    const problem = await parseProblem(response)
     throwForBadResponse(response, problem)
   }
-  const json = (await response.json()) as ChatResponse
-  handlers.onMetadata?.(json)
-  return json
+
+  if (contentType.includes('text/event-stream')) {
+    const streamed = await readSse(response, handlers)
+    if (streamed) return streamed
+    throw new Error('Assistant stream ended before completing. Please check your tickets or try again.')
+  }
+  if (contentType.includes('application/json')) {
+    const json = (await response.json()) as ChatResponse
+    handlers.onMetadata?.(json)
+    return json
+  }
+  throw new Error('Unexpected response format from assistant.')
 }
 
 export async function approveChatRequest(payload: ChatApproveRequest): Promise<ChatApproveResponse> {

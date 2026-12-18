@@ -22,6 +22,7 @@ from app.ai.guardrails import (
     mask_pii,
     redact_secrets,
     sanitize_output_text,
+    sanitize_untrusted_text,
 )
 from app.ai.mcp.server import create_mcp_server
 from app.ai.providers import ChatMessage, CompletionResult, LLMProviderChain
@@ -117,7 +118,11 @@ OPENAI_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "create_ticket",
             "description": (
                 "Prepare a ticket proposal and return an Approve | Cancel confirmation card; "
-                "does not submit or create a ticket."
+                "does not submit or create a ticket. ONLY call when the user explicitly asks "
+                "to create, draft, or open a ticket (or confirms your offer to draft one) AND "
+                "the specific item/issue and reason are clear. Do NOT call for policy questions, "
+                "troubleshooting questions, or vague requests—answer or ask clarifying "
+                "questions first."
             ),
             "parameters": {
                 "type": "object",
@@ -295,12 +300,16 @@ def _ticket_summary(payload: dict[str, Any], *, include_description: bool = True
         return ""
     title = str(payload.get("title") or "").strip()
     state = str(payload.get("state") or "").replace("_", " ").lower().strip()
-    description = (
+    raw_untrusted = (
         str(payload.get("untrusted_data") or "")
         .replace("<untrusted_data>", "")
         .replace("</untrusted_data>", "")
         .strip()
     )
+    if "\nDescription: " in raw_untrusted:
+        description = raw_untrusted.split("\nDescription: ", 1)[1].strip()
+    else:
+        description = raw_untrusted
     summary = f"Ticket {code}"
     if title:
         summary += f" - {title}"
@@ -358,7 +367,14 @@ async def run_agent(
     """Run one bounded assistant turn with closure-bound tools."""
     started = time.perf_counter()
     clean_message = _mask_input(message)
+    turns = history or []
     injection = detect_prompt_injection(message)
+    if not injection.is_injection:
+        for turn in turns:
+            turn_injection = detect_prompt_injection(str(turn.get("content") or ""))
+            if turn_injection.is_injection:
+                injection = turn_injection
+                break
     if injection.is_injection:
         db.add(
             AuditLog(
@@ -390,7 +406,6 @@ async def run_agent(
             injection_detected=True,
         )
     ticket_codes = _extract_ticket_codes(clean_message)
-    turns = history or []
     request_context = next(
         (
             _mask_input(str(turn.get("content") or ""))
@@ -442,15 +457,7 @@ async def run_agent(
 
     retrieval: list[dict[str, Any]] = []
     refused = False
-    if has_live_provider:
-        # Live LLM available: do not pre-block with keyword/greeting gates.
-        # Provide RAG evidence opportunistically for non-ticket turns.
-        if not ticket_codes and not approval_intent:
-            try:
-                retrieval = retrieve_policy_chunks(clean_message, settings, require_match=False)
-            except RetrievalError:
-                retrieval = []
-    else:
+    if not has_live_provider:
         off_topic = (
             not ticket_codes
             and not approval_intent
@@ -489,37 +496,44 @@ async def run_agent(
         daily_metrics.record_request(latency_ms=base.latency_ms, provider="offline")
         return base
 
+    def _build_offline_plan() -> list[tuple[str, dict[str, Any]]]:
+        if ticket_codes:
+            # A ticket reference is a lookup intent: route straight to the scoped
+            # get_ticket tool rather than falling through to search_kb. Only add
+            # search_kb when the user also asks a distinct policy question.
+            offline_plan: list[tuple[str, dict[str, Any]]] = [
+                ("get_ticket", {"ticket_code": ticket_codes[0]}),
+            ]
+            if _POLICY_INTENT_RE.search(clean_message):
+                offline_plan.append(("search_kb", {"query": clean_message}))
+            return offline_plan
+        return [("search_kb", {"query": clean_message})]
+
     mcp: FastMCP = create_mcp_server(current_user=current_user, db=db, settings=settings)
-    if ticket_codes:
-        # A ticket reference is a lookup intent: route straight to the scoped
-        # get_ticket tool rather than falling through to search_kb. Only add
-        # search_kb when the user also asks a distinct policy question.
-        plan: list[tuple[str, dict[str, Any]]] = [
-            ("get_ticket", {"ticket_code": ticket_codes[0]}),
-        ]
-        if _POLICY_INTENT_RE.search(clean_message):
-            plan.append(("search_kb", {"query": clean_message}))
-    else:
-        plan = [("search_kb", {"query": clean_message})]
-    if approval_intent and not has_live_provider:
-        plan.append(("create_ticket", _proposal_from_message(proposal_message, settings)))
+    # In live mode, let the LLM decide via tool_choice="auto" (0 tools for greetings).
+    plan: list[tuple[str, dict[str, Any]]] = []
+    if not has_live_provider:
+        plan = _build_offline_plan()
+        if approval_intent:
+            plan.append(("create_ticket", _proposal_from_message(proposal_message, settings)))
 
     tool_payloads: dict[str, dict[str, Any]] = {}
     approval: ApprovalPrompt | None = None
     tool_calls: list[str] = []
+    executed_call_keys: set[tuple[str, str]] = set()
     trace_steps: list[TraceStep] = []
     steps = 0
     step_limit = False
     injection_detected = injection.is_injection
 
-    async def _execute_tool(name: str, args: dict[str, Any]) -> None:
-        nonlocal approval, injection_detected, step_limit, steps
+    async def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal approval, citations, injection_detected, retrieval, step_limit, steps
         if name not in ALLOWED_TOOLS:
             _LOGGER.warning("blocked_tool", extra={"tool": name})
-            return
+            return None
         if steps >= settings.agent_max_steps:
             step_limit = True
-            return
+            return None
         tool_started = time.perf_counter()
         tool_metadata = {
             "prompt_version": route.prompt_version,
@@ -567,6 +581,7 @@ async def run_agent(
             await on_step(step_record)
         tool_payloads[name] = payload
         tool_calls.append(name)
+        executed_call_keys.add((name, json.dumps(args, sort_keys=True, default=str)))
         steps += 1
         _tool_audit(
             db,
@@ -582,6 +597,11 @@ async def run_agent(
             span_id=span_id,
         )
 
+        if name == "search_kb" and payload.get("status") == "ok":
+            raw_results = payload.get("results")
+            if isinstance(raw_results, list):
+                retrieval = list(raw_results)
+                citations = _citations_from(retrieval)
         if name == "get_ticket" and payload.get("status") == "ok":
             untrusted = str(payload.get("untrusted_data", ""))
             # The spotlight wrapper is trusted framing; only inspect its content.
@@ -603,6 +623,7 @@ async def run_agent(
                 )
             except (KeyError, TypeError, ValueError):
                 _LOGGER.warning("approval_payload_invalid")
+        return payload
 
     for name, args in plan:
         await _execute_tool(name, args)
@@ -614,37 +635,129 @@ async def run_agent(
         untrusted = payload.get("untrusted_data")
         if untrusted:
             context_parts.append(f"{name} evidence: {untrusted}")
-    messages = [ChatMessage(role="system", content=load_system_prompt(settings))]
-    for turn in (history or [])[-6:]:
+    system_prompt = (
+        f"{load_system_prompt(settings)}\n\n"
+        "## Caller context\n\n"
+        f"Authenticated user role: `{current_user.role}`"
+    )
+    messages = [ChatMessage(role="system", content=system_prompt)]
+    for turn in turns[-6:]:
         role = str(turn.get("role", ""))
-        content = _mask_input(str(turn.get("content") or ""))
+        content = sanitize_untrusted_text(str(turn.get("content") or ""))
         if role in {"user", "assistant"} and content.strip():
             messages.append(ChatMessage(role=role, content=content[: settings.chat_max_chars]))
     messages.append(ChatMessage(role="user", content="\n".join(context_parts)))
 
     completion: CompletionResult | None = None
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
     if not step_limit:
         chain = provider_chain or LLMProviderChain(settings, transport=transport)
-        completion = await chain.generate(
-            messages,
-            models=route.models,
-            tier=route.tier,
-            tools=OPENAI_TOOL_DEFINITIONS,
-            tool_choice="auto",
-            prompt_version=route.prompt_version,
-            request_id=request_id,
-        )
-        for tool_call in completion.tool_calls:
-            if tool_call.name in tool_calls:
-                continue
-            arguments = dict(tool_call.arguments)
-            if tool_call.name == "create_ticket":
-                arguments["policy_citation"] = _policy_citation_from(tool_payloads)
-            await _execute_tool(tool_call.name, arguments)
-            if step_limit:
-                break
+        if not has_live_provider:
+            completion = await chain.generate(
+                messages,
+                models=route.models,
+                tier=route.tier,
+                tools=OPENAI_TOOL_DEFINITIONS,
+                tool_choice="auto",
+                prompt_version=route.prompt_version,
+                request_id=request_id,
+            )
+            total_prompt_tokens += completion.prompt_tokens
+            total_completion_tokens += completion.completion_tokens
+            for tool_call in completion.tool_calls:
+                if tool_call.name in tool_calls:
+                    continue
+                arguments = dict(tool_call.arguments)
+                if tool_call.name == "create_ticket":
+                    arguments["policy_citation"] = _policy_citation_from(tool_payloads)
+                await _execute_tool(tool_call.name, arguments)
+                if step_limit:
+                    break
+        else:
+            # Bounded tool-calling loop when live providers are enabled.
+            max_llm_turns = max(1, settings.agent_max_steps)
+            for _ in range(max_llm_turns):
+                completion = await chain.generate(
+                    messages,
+                    models=route.models,
+                    tier=route.tier,
+                    tools=OPENAI_TOOL_DEFINITIONS,
+                    tool_choice="auto",
+                    prompt_version=route.prompt_version,
+                    request_id=request_id,
+                )
+                total_prompt_tokens += completion.prompt_tokens
+                total_completion_tokens += completion.completion_tokens
+                if completion.degraded or not completion.tool_calls:
+                    break
+                tool_evidence_lines: list[str] = []
+                executed_any = False
+                for tool_call in completion.tool_calls:
+                    arguments = dict(tool_call.arguments)
+                    if tool_call.name == "create_ticket" and not arguments.get("policy_citation"):
+                        arguments["policy_citation"] = _policy_citation_from(tool_payloads)
+                    call_key = (
+                        tool_call.name,
+                        json.dumps(arguments, sort_keys=True, default=str),
+                    )
+                    if call_key in executed_call_keys:
+                        continue
+                    payload = await _execute_tool(tool_call.name, arguments)
+                    if step_limit:
+                        break
+                    if payload is not None:
+                        executed_any = True
+                        untrusted = payload.get("untrusted_data")
+                        if untrusted:
+                            tool_evidence_lines.append(f"{tool_call.name} evidence: {untrusted}")
+                        else:
+                            tool_evidence_lines.append(
+                                f"{tool_call.name} status: {payload.get('status', 'ok')}"
+                            )
+                if step_limit or approval is not None or not executed_any:
+                    break
+                messages.append(
+                    ChatMessage(
+                        role="assistant",
+                        content=completion.text or "I am looking up that information now.",
+                    )
+                )
+                messages.append(
+                    ChatMessage(
+                        role="user",
+                        content=(
+                            "Tool results:\n"
+                            + "\n".join(tool_evidence_lines)
+                            + "\nAnswer the user using only this verified evidence and "
+                            "follow all citation and <untrusted_data> rules. "
+                            "Do not call `create_ticket` unless the user explicitly asked to "
+                            "create/draft a ticket (or confirmed creating one) and provided the "
+                            "specific item and reason; otherwise answer the question and ask "
+                            "clarifying questions or offer to draft a ticket if helpful."
+                        ),
+                    )
+                )
 
-    if approval_intent and approval is None and not step_limit:
+            if completion is not None and completion.degraded and not tool_calls and not step_limit:
+                # All live providers failed before running tools: fall back to deterministic
+                # offline plan only for ticket lookups, confirmations, or supported topics.
+                if ticket_codes or approval_intent or _SUPPORTED_TOPIC_RE.search(clean_message):
+                    for name, args in _build_offline_plan():
+                        await _execute_tool(name, args)
+                        if step_limit:
+                            break
+
+    # In live non-degraded mode, do NOT let _APPROVAL_INTENT_RE override the LLM's decision
+    # on policy questions (e.g. "Do I need VPN access?"). Only honor explicit confirmation of
+    # a prior draft (`history_approval_intent`), or full heuristic in offline/degraded mode.
+    is_offline_or_degraded = (not has_live_provider) or (
+        completion is not None and completion.degraded
+    )
+    should_auto_propose = (
+        approval_intent if is_offline_or_degraded else history_approval_intent
+    )
+    if should_auto_propose and approval is None and not step_limit:
         arguments = _proposal_from_message(proposal_message, settings)
         arguments["policy_citation"] = _policy_citation_from(tool_payloads)
         await _execute_tool("create_ticket", arguments)
@@ -678,8 +791,10 @@ async def run_agent(
             + " I prepared a ticket proposal for your confirmation; no ticket has been created yet."
         )
     summary = _ticket_summary(ticket_payload, include_description=not injection_detected)
-    if summary and summary not in answer:
-        answer = answer.rstrip() + " " + summary
+    ticket_code = str(ticket_payload.get("ticket_code") or "").strip()
+    if summary and (not completion_text or (ticket_code and ticket_code not in answer)):
+        if summary not in answer:
+            answer = f"{answer.rstrip()}\n\n{summary}" if answer.strip() else summary
     if ticket_payload.get("status") == "not_found" and "couldn't find" not in answer.lower():
         raw_code = ticket_payload.get("ticket_code") or (ticket_codes[0] if ticket_codes else "")
         code = str(raw_code).strip()
@@ -725,11 +840,11 @@ async def run_agent(
         model_used = completion.model
         fallback_used = list(completion.fallback_used)
         degraded = degraded or completion.degraded
-        tokens = completion.total_tokens
+        tokens = total_prompt_tokens + total_completion_tokens
         usage = router.account(
             route,
-            prompt_tokens=completion.prompt_tokens,
-            completion_tokens=completion.completion_tokens,
+            prompt_tokens=total_prompt_tokens,
+            completion_tokens=total_completion_tokens,
             provider=completion.provider,
         )
         cost = usage.estimated_usd_cost

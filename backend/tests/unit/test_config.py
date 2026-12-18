@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from pathlib import Path
 
@@ -27,6 +27,8 @@ def test_settings_defaults() -> None:
     assert settings.offline_mode is False
     assert settings.llm_timeout_seconds == 20.0
     assert settings.llm_max_retries == 2
+    assert settings.llm_max_output_tokens == 2048
+    assert settings.groq_reasoning_effort == "low"
     assert settings.llm_retry_base_seconds == 0.5
     assert settings.llm_retry_max_seconds == 8.0
     assert settings.cb_failure_threshold == 3
@@ -37,7 +39,7 @@ def test_settings_defaults() -> None:
     assert settings.approval_ttl_minutes == 10
     assert settings.chat_max_chars == 2000
     assert settings.rag_top_k == 4
-    assert settings.rag_min_score == 0.2
+    assert settings.rag_min_score == 0.55
     assert settings.rag_chunk_max_chars == 1200
     assert settings.prompt_version == "assistant_v1"
     assert settings.log_level == "INFO"

@@ -1,4 +1,4 @@
-﻿"""Application settings loaded from environment variables.
+"""Application settings loaded from environment variables.
 
 All tunable values are defined here (and overridable via .env) to avoid magic numbers.
 """
@@ -63,7 +63,8 @@ class Settings(BaseSettings):
     llm_retry_max_seconds: float = Field(default=8.0, gt=0)
     llm_retry_after_max_seconds: float = Field(default=60.0, gt=0)
     llm_temperature: float = Field(default=0.2, ge=0, le=2)
-    llm_max_output_tokens: int = Field(default=512, ge=1)
+    llm_max_output_tokens: int = Field(default=2048, ge=1)
+    groq_reasoning_effort: Literal["low", "medium", "high"] | None = Field(default="low")
     cb_failure_threshold: int = Field(default=3, ge=1)
     cb_recovery_seconds: int = Field(default=30, ge=1)
     rate_limit_requests: int = Field(default=30, ge=1)
@@ -77,7 +78,7 @@ class Settings(BaseSettings):
     chat_max_chars: int = Field(default=2000, ge=1, le=10000)
     router_strong_message_chars: int = Field(default=240, ge=1)
     rag_top_k: int = Field(default=4, ge=1, le=20)
-    rag_min_score: float = Field(default=0.2, ge=0.0, le=1.0)
+    rag_min_score: float = Field(default=0.55, ge=0.0, le=1.0)
     rag_chunk_max_chars: int = Field(default=1200, ge=200)
 
     # Observability & Mode

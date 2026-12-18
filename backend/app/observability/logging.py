@@ -1,4 +1,4 @@
-﻿"""Structured JSON logging with request/trace/span context."""
+"""Structured JSON logging with request/trace/span context."""
 
 from __future__ import annotations
 
@@ -111,6 +111,9 @@ class JsonLogFormatter(logging.Formatter):
             "provider_used",
             "fallback_used",
             "latency_ms",
+            "finish_reason",
+            "prompt_tokens",
+            "completion_tokens",
         ):
             value = getattr(record, key, None)
             if value is not None:

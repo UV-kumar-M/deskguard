@@ -19,12 +19,29 @@ from app.ai.guardrails import (
     spotlight_untrusted_text,
     validate_ticket_id,
 )
+from app.ai.rag.ingest import load_policy_chunks
 from app.ai.rag.retriever import format_citation, retrieve_policy_chunks
 from app.core.config import Settings
-from app.db.models import User
+from app.db.models import Ticket, User
 from app.schemas.tickets import TicketCreateRequest
 from app.services.approval_service import create_pending_approval
 from app.services.ticket_service import get_ticket_scoped
+
+
+def _requester_display_name(ticket: Ticket) -> str:
+    """Return non-PII requester display name without exposing raw email/domain."""
+    requester = getattr(ticket, "requester", None)
+    if requester is None:
+        return "Unknown requester"
+    display_name = str(getattr(requester, "display_name", "") or "").strip()
+    if display_name:
+        return sanitize_untrusted_text(display_name)
+    email = str(getattr(requester, "email", "") or "").strip()
+    if "@" in email:
+        local = email.split("@", 1)[0].replace(".", " ").replace("_", " ").strip()
+        if local:
+            return sanitize_untrusted_text(local.title())
+    return "Unknown requester"
 
 
 def create_mcp_server(current_user: User, db: Session, settings: Settings) -> FastMCP:
@@ -39,11 +56,18 @@ def create_mcp_server(current_user: User, db: Session, settings: Settings) -> Fa
         except Exception:
             results = []
 
-        lines = [
-            f"{format_citation(str(item.get('doc', '')), str(item.get('section', '')))}: "
-            f"{str(item.get('snippet', ''))}"
-            for item in results
-        ]
+        # Pass full section text to the LLM in untrusted_data (up to rag_chunk_max_chars)
+        # while keeping structured citation snippets concise for UI badges.
+        chunks_by_key: dict[tuple[str, str], list[str]] = {}
+        for chunk in load_policy_chunks(settings):
+            chunks_by_key.setdefault((chunk.doc, chunk.section), []).append(chunk.text)
+        lines = []
+        for item in results:
+            doc = str(item.get("doc", ""))
+            section = str(item.get("section", ""))
+            full_text = "\n\n".join(chunks_by_key.get((doc, section), []))
+            evidence = full_text or str(item.get("snippet", ""))
+            lines.append(f"{format_citation(doc, section)}: {evidence}")
         citations = [
             format_citation(str(item.get("doc", "")), str(item.get("section", "")))
             for item in results
@@ -70,14 +94,25 @@ def create_mcp_server(current_user: User, db: Session, settings: Settings) -> Fa
                 return {"status": "not_found", "message": "Ticket not found."}
             return {"status": "error", "message": "Ticket lookup failed."}
 
+        requester_name = _requester_display_name(ticket)
+        ticket_evidence = (
+            f"Ticket: {ticket.ticket_code}\n"
+            f"Title: {ticket.title}\n"
+            f"Requester: {requester_name}\n"
+            f"Category: {ticket.category}\n"
+            f"Priority: {ticket.priority}\n"
+            f"Status: {ticket.status}\n"
+            f"Description: {ticket.description}"
+        )
         return {
             "status": "ok",
             "ticket_code": ticket.ticket_code,
             "title": sanitize_untrusted_text(ticket.title),
+            "requester_name": requester_name,
             "category": ticket.category,
             "priority": ticket.priority,
             "state": ticket.status,
-            "untrusted_data": spotlight_untrusted_text(ticket.description),
+            "untrusted_data": spotlight_untrusted_text(ticket_evidence),
         }
 
     @mcp.tool(name="create_ticket", description="Propose a ticket; requires user confirmation.")
