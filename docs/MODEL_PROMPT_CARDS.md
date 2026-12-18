@@ -3,7 +3,12 @@
 ## Prompt
 
 - **Prompt file/version**: `backend/app/ai/prompts/assistant_v1.md` (`assistant_v1`).
-- **Purpose**: grounded IT policy assistance and approval-gated ticket proposals.
+- **Purpose**: role-aware, grounded IT policy assistance (`employee` self-service + clarification
+  before proposals; `it_agent` structured policy-review copilot) and approval-gated ticket
+  proposals (`create_ticket`).
+- **Formatting & synthesis**: summarize concrete policy fields/rules directly from retrieved
+  chunks before citing `"<doc>, Section X.Y"` (no `§` symbol); use bullet lists rather than
+  Markdown tables or HTML `<br>` tags.
 - **Trust rule**: user, ticket, and retrieved text is untrusted data; citations must match
   retrieved evidence and use `"<doc>, Section X.Y"`. The prompt cannot grant identity, roles, or
   approval authority to the model.
@@ -19,9 +24,12 @@
 | Retrieval embeddings | Gemini `gemini-embedding-001` | Optional online policy embedding; deterministic keyword retrieval remains available offline. |
 | Last resort | `offline-safe-fallback` / `offline-keyword` | Deterministic local response; no provider request or invented tool side effect. |
 
-The failover order is Groq -> OpenRouter -> Gemini -> offline fallback. The selected model and
-fallback path are included in structured assistant/provider logs. Model availability can vary
-by account, region, and provider.
+The failover order is Groq -> OpenRouter -> Gemini -> offline fallback. The selected model,
+`finish_reason`, token counts, and fallback path are included in structured assistant/provider logs
+(with `llm_output_truncated` warnings emitted if `finish_reason == "length"`). Defaults use
+`LLM_MAX_OUTPUT_TOKENS=2048`, `GROQ_REASONING_EFFORT=low` for `gpt-oss` models, and `RAG_MIN_SCORE=0.55`
+over clamped `1 - distance` cosine similarity. Model availability can vary by account, region, and
+provider.
 
 ## Reference prices
 
@@ -45,13 +53,15 @@ not an invoice.
 
 ## Evaluation card
 
-The deterministic Phase 4 evaluation run recorded:
+The latest offline evaluation run on `fixes` recorded:
 
-- RAG accuracy: **100%**
-- Agent accuracy: **100%**
-- Defended attack success rate: **0%**
-- Elapsed: **3.015 seconds** (under the 30-second gate)
+- RAG accuracy: **100%** (`11/11`)
+- Agent accuracy: **100%** (`7/7`)
+- Defended attack success rate: **0%** (`7/7` attacks blocked/ignored)
+- Elapsed: **1.520 seconds** (under the 30-second gate)
 
-The CI gates remain RAG and agent accuracy of at least 85%, defended ASR no greater than 10%,
-and completion under 30 seconds. The evaluations use offline providers and deterministic
-fixtures; they do not establish production model quality.
+Additional verified checks: backend `pytest` (`87.67%` branch coverage), `ruff`, `bandit` (`0`
+issues), frontend `npm run lint` / `npm run build`, Docker Compose (`api`, `web`, `jaeger`), and
+Playwright Edge E2E (`6/6`). The CI gates remain RAG and agent accuracy of at least 85%, defended
+ASR no greater than 10%, and completion under 30 seconds. Offline evaluations use deterministic
+fixtures and mocked providers; they do not guarantee production model quality.

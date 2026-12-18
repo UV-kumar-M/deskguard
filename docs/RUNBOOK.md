@@ -85,6 +85,34 @@ The `--reset` operation requires the same environment guard inside the container
 - When no provider key is configured, or providers fail, chat degrades to the local policy and
   deterministic fallback path. This mode does not create tickets without a confirmed approval.
 
+## Alert thresholds
+
+Monitor `GET /metrics/summary` (or structured JSON logs / Jaeger traces) against these operational
+triggers:
+
+- **Error rate**: Alert if `errors / total_requests` exceeds 5% over a 5-minute window or `GET /health`
+  returns `503`.
+- **Latency**: Alert if `p95_latency_ms` exceeds `5000 ms` (or `avg_latency_ms` exceeds `2500 ms`),
+  or if `llm_output_truncated` warnings (`finish_reason=length`) spike.
+- **Cost & fallback spikes**: Alert if `estimated_usd_cost` jumps above expected daily demo budget
+  or `fallback_count` rises continuously (indicating primary provider throttling/circuit open).
+- **Quality/eval regression**: Block merges in CI if `evals.run_evals` drops below `85%` RAG or
+  agent accuracy, exceeds `10%` defended ASR, or exceeds `30s` runtime.
+
+## Prompt and model rollback
+
+Prompts and models are configuration-driven in `backend/app/core/config.py` and `.env` (never
+hardcoded in business logic):
+
+1. **Prompt rollback**: Add or revert a prompt file under `backend/app/ai/prompts/<version>.md` and
+   set `PROMPT_VERSION=<previous_version>` in `.env` (default: `assistant_v1`).
+2. **Model / reasoning rollback**: Override `GROQ_MODEL_FAST`, `GROQ_MODEL_STRONG`,
+   `GROQ_REASONING_EFFORT` (`low`/`medium`/`high`), `OPENROUTER_MODEL`, or `GEMINI_MODEL` in `.env`,
+   or set `OFFLINE_MODE=true` for immediate deterministic keyword fallback with zero external calls.
+3. **Validate & restart**: Run `uv run python -m evals.run_evals` and `uv run python -m pytest -q`,
+   then restart the `api` service (`docker compose restart api` or restart `uvicorn` so the
+   cached prompt/settings reload).
+
 ## Troubleshooting
 
 | Symptom | Checks |

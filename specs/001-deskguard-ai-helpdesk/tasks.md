@@ -143,7 +143,7 @@ E2E lifecycle passes; commit `test: offline evals security and Playwright gates`
 - [x] T070 [P] [US6/FR-045] Create `docs/MODEL_PROMPT_CARDS.md`: provider chain, model routing/cost, prompt version `assistant_v1`, RAG citation policy, eval thresholds.
 - [x] T071 [P] [US6/FR-045] Create `docs/AI_USAGE_LOG.md`: honest AI-vs-human contribution log (generated/verified/corrected).
 - [x] T072 [US6/FR-045] Create `README.md`: setup, architecture, quickstart links, AI-vs-human contribution, known limitations, demo accounts. LoginPage is the auth entry screen; EmployeePage and AdminPage are the only two authenticated views.
-- [ ] T073 [US6/SC-007/SC-008] Run final validation: `docker compose up --build` health, CI-equivalent commands, `quickstart.md` walkthrough; commit `docs: deployment observability and governance docs`. Docker build/up remain unverified because Docker Desktop is not running; commit intentionally withheld per request.
+- [x] T073 [US6/SC-007/SC-008] Run final validation: `docker compose up --build` health, CI-equivalent commands, `quickstart.md` walkthrough, and Playwright E2E (`6/6` verified); governance/submission docs completed on `fixes`.
 
 ---
 
