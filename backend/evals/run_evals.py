@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import secrets
 import tempfile
 import time
 from pathlib import Path
@@ -50,6 +51,8 @@ def _new_context(db_path: Path) -> tuple[Session, sessionmaker[Session], Any, Se
         _env_file=None,
         APP_ENV="test",
         OFFLINE_MODE=True,
+        SECRET_KEY=secrets.token_urlsafe(),
+        SEED_DEMO_PASSWORD=secrets.token_urlsafe(),
         POLICY_DOCS_DIR="../data/policy_docs",
         SQLITE_PATH=str(db_path),
         RATE_LIMIT_REQUESTS=1000,

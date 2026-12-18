@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Generator
 from pathlib import Path
 
@@ -11,14 +12,10 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+os.environ["SECRET_KEY"] = "offline-test-signing-key-not-for-production"
+os.environ["SEED_DEMO_PASSWORD"] = "ChangeMe123!"
+
 from app.core.config import Settings
-
-
-@pytest.fixture(autouse=True)
-def configure_required_test_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Provide non-production credentials to tests unless a test overrides them."""
-    monkeypatch.setenv("SECRET_KEY", "offline-test-signing-key-not-for-production")
-    monkeypatch.setenv("SEED_DEMO_PASSWORD", "ChangeMe123!")
 
 
 @pytest.fixture()
