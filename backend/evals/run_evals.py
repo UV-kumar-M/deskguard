@@ -5,11 +5,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import secrets
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+# CI/offline runners may not provide secrets; set ephemeral defaults before app imports.
+os.environ.setdefault("SECRET_KEY", secrets.token_urlsafe(32))
+os.environ.setdefault("SEED_DEMO_PASSWORD", secrets.token_urlsafe(32))
 
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
