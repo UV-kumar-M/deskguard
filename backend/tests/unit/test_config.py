@@ -14,7 +14,11 @@ def _clear_settings_cache() -> None:
 
 def test_settings_defaults() -> None:
     _clear_settings_cache()
-    settings = Settings(_env_file=None)
+    settings = Settings(
+        _env_file=None,
+        SECRET_KEY="unit-test-secret-key-at-least-16",
+        SEED_DEMO_PASSWORD="UnitTestPass123!",
+    )
 
     assert settings.app_env == "development"
     assert settings.jwt_algorithm == "HS256"
@@ -48,6 +52,8 @@ def test_settings_defaults() -> None:
 
 def test_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_settings_cache()
+    monkeypatch.setenv("SECRET_KEY", "unit-test-secret-key-at-least-16")
+    monkeypatch.setenv("SEED_DEMO_PASSWORD", "UnitTestPass123!")
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("JWT_EXPIRE_MINUTES", "15")
     monkeypatch.setenv("LLM_MAX_RETRIES", "4")
@@ -99,6 +105,8 @@ def test_secretstr_fields_hide_values(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_resolved_paths_are_absolute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SECRET_KEY", "unit-test-secret-key-at-least-16")
+    monkeypatch.setenv("SEED_DEMO_PASSWORD", "UnitTestPass123!")
     monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "deskguard.db"))
     monkeypatch.setenv("CHROMA_DIR", str(tmp_path / "chroma"))
     monkeypatch.setenv("POLICY_DOCS_DIR", str(tmp_path / "policy_docs"))
@@ -112,6 +120,19 @@ def test_resolved_paths_are_absolute(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
 
 def test_invalid_numeric_setting_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SECRET_KEY", "unit-test-secret-key-at-least-16")
+    monkeypatch.setenv("SEED_DEMO_PASSWORD", "UnitTestPass123!")
     monkeypatch.setenv("JWT_EXPIRE_MINUTES", "0")
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+
+def test_secret_settings_are_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    monkeypatch.delenv("SEED_DEMO_PASSWORD", raising=False)
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, SEED_DEMO_PASSWORD="UnitTestPass123!")
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, SECRET_KEY="unit-test-secret-key-at-least-16")

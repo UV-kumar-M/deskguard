@@ -15,8 +15,8 @@ services:
         required: false
     environment:
       APP_ENV: ${APP_ENV:-development}
-      SECRET_KEY: ${SECRET_KEY:-dev-only-change-me-in-env-32-chars}
-      SEED_DEMO_PASSWORD: ${SEED_DEMO_PASSWORD:-ChangeMe123!}
+      SECRET_KEY: "${SECRET_KEY:?Set SECRET_KEY in .env or environment}"
+      SEED_DEMO_PASSWORD: "${SEED_DEMO_PASSWORD:?Set SEED_DEMO_PASSWORD in .env or environment}"
       ALLOW_SEED_RESET: ${ALLOW_SEED_RESET:-false}
       OFFLINE_MODE: ${OFFLINE_MODE:-false}
       SQLITE_PATH: /app/data/deskguard.db

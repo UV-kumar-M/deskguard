@@ -25,16 +25,10 @@ class Settings(BaseSettings):
     app_name: str = "DeskGuard API"
     app_env: Literal["development", "test", "production"] = Field(default="development")
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field(default="INFO")
-    secret_key: SecretStr = Field(
-        default=SecretStr("dev-only-change-me-in-env-32-chars"),
-        min_length=16,
-    )
+    secret_key: SecretStr = Field(min_length=16)
     jwt_algorithm: str = Field(default="HS256")
     jwt_expire_minutes: int = Field(default=60, ge=1, le=1440)
-    seed_demo_password: SecretStr = Field(
-        default=SecretStr("ChangeMe123!"),
-        min_length=8,
-    )
+    seed_demo_password: SecretStr = Field(min_length=8)
     allow_seed_reset: bool = Field(default=False)
 
     # Storage

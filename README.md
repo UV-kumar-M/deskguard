@@ -24,7 +24,8 @@ Requirements: Python 3.12+, `uv`, Node.js/npm.
 
 ```powershell
 Copy-Item .env.example .env
-# Set unique local SECRET_KEY and SEED_DEMO_PASSWORD values in .env.
+# Set unique local SECRET_KEY (at least 16 characters) and SEED_DEMO_PASSWORD
+# (at least 8 characters) values in .env before starting the backend.
 
 Set-Location D:\deskguard\backend
 uv sync

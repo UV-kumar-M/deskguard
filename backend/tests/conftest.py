@@ -14,6 +14,13 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings
 
 
+@pytest.fixture(autouse=True)
+def configure_required_test_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Provide non-production credentials to tests unless a test overrides them."""
+    monkeypatch.setenv("SECRET_KEY", "offline-test-signing-key-not-for-production")
+    monkeypatch.setenv("SEED_DEMO_PASSWORD", "ChangeMe123!")
+
+
 @pytest.fixture()
 def sqlite_engine(tmp_path: Path) -> Generator[Engine, None, None]:
     """Create a file-backed SQLite engine with WAL/FK pragmas for tests."""
