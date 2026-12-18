@@ -44,3 +44,23 @@
 - Docker CLI and Compose are installed, but Docker Desktop's Linux daemon is not running, so
   image builds and `docker compose up --build` health validation could not run. No commit was
   created, per request. No `.env` file or credentials were read or modified.
+
+## 2026-12-18 — `fixes` branch live-testing fixes, hardening, and documentation
+
+- Investigated live-testing defects (greeting `"hi"` running `search_kb`, premature `create_ticket`
+  proposals before clarification, role-blind `it_agent` replies, 240-char truncated KB context, raw
+  ticket string splicing, `gpt-oss-20b` `max_tokens` truncation, and broken Markdown tables).
+- Replaced unconditional pre-LLM RAG/planning in live mode with a bounded `tool_choice="auto"`
+  loop, fixed Chroma cosine similarity math (`min(1.0, max(0.0, 1.0 - distance))`, `rag_min_score=0.55`),
+  injected caller role context into the system prompt, passed full policy section text in
+  `search_kb` `untrusted_data`, exposed non-PII requester display names in `get_ticket`, raised
+  `llm_max_output_tokens=2048` with `groq_reasoning_effort="low"`, persisted ticket `policy_doc`/
+  `policy_section`/`ai_summary`/`requester_email`, fixed `/api/chat` metrics double-counting,
+  hardened `history` injection scanning and secret redaction, and removed blind SSE retry.
+- Completed capstone documentation gaps in `README.md` (architecture & LLMOps diagram, AI-vs-human
+  contribution, known limitations), `docs/RUNBOOK.md` (alert thresholds, prompt/model rollback),
+  `docs/MODEL_PROMPT_CARDS.md`, and `specs/001-deskguard-ai-helpdesk/tasks.md` (`T073`).
+- Verified Ruff, Bandit (`0` issues), full `pytest` (`87.67%` branch coverage), offline evals
+  (`11/11` RAG, `7/7` agent, `7/7` attacks defended, `1.520s`), and frontend lint/build; Docker
+  Compose and Playwright Edge E2E (`6/6`) were verified during live testing. No `.env` credentials
+  were read or committed.
